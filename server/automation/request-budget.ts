@@ -42,7 +42,7 @@ export class RequestBudget {
   activeRequests() {
     return Number(this.db.prepare("SELECT COUNT(*) AS n FROM auto_model_requests WHERE account_id=? AND state='active'").get(this.policy.key).n);
   }
-  reserve(id: string, raw: Buffer): Buffer {
+  reserve(id: string, raw: Buffer, protocol: 'responses' | 'gemini' = 'responses'): Buffer {
     return this.db.transaction(() => {
       const state = this.state();
       if (this.activeRequests() >= (this.policy.maxConcurrent ?? 1)) throw new ModelBudgetExceeded('同一预算仍有模型请求执行中，请等待当前执行结束后恢复。');
@@ -55,18 +55,36 @@ export class RequestBudget {
       let images = 0;
       const text = JSON.stringify(body, (key, value) => {
         if (typeof value === 'string' && (value.startsWith('data:image/') || key === 'image_url')) { images++; return '[image]'; }
+        if ((key === 'inlineData' || key === 'inline_data') && value && typeof value === 'object' && typeof (value as Record<string, unknown>).data === 'string') { images++; return '[image]'; }
         return value;
       });
       // Admission estimates are not a guarantee about a third-party tokenizer.
       const input = Buffer.byteLength(text) + images * 16384;
-      const requested = typeof body.max_output_tokens === 'number' ? body.max_output_tokens : (this.policy.maxOutputTokens || 8192);
+      const genConfig = protocol === 'gemini' && body.generationConfig && typeof body.generationConfig === 'object' && !Array.isArray(body.generationConfig)
+        ? (body.generationConfig as Record<string, unknown>)
+        : undefined;
+      const requested = protocol === 'gemini'
+        ? (typeof genConfig?.maxOutputTokens === 'number' ? genConfig.maxOutputTokens : (this.policy.maxOutputTokens || 8192))
+        : (typeof body.max_output_tokens === 'number' ? body.max_output_tokens : (this.policy.maxOutputTokens || 8192));
       const output = Math.floor(Math.min(requested, this.policy.maxOutputTokens || 8192, remaining - input));
       if (!Number.isFinite(output) || output < 1) throw new ModelBudgetExceeded('剩余预算不足以接收本次上下文；请缩小上下文或显式调整预算。');
-      if (!body.__compact) body.max_output_tokens = output;
-      else throw new ModelBudgetExceeded('当前提供方压缩接口未支持可验证的输出预算，已阻止压缩调用；请新建会话并复用证据。');
-      delete body.__compact;
+      if (protocol === 'gemini') {
+        body.generationConfig = { ...(genConfig || {}), maxOutputTokens: output };
+      } else {
+        if (!body.__compact) body.max_output_tokens = output;
+        else throw new ModelBudgetExceeded('当前提供方压缩接口未支持可验证的输出预算，已阻止压缩调用；请新建会话并复用证据。');
+        delete body.__compact;
+      }
       this.db.prepare('INSERT INTO auto_model_requests(id,account_id,run_key,state,charged,fingerprint) VALUES(?,?,?,?,?,?)').run(id, this.policy.key, this.policy.runKey, 'active', input + output,fingerprint);
       return Buffer.from(JSON.stringify(body));
+    });
+  }
+  recordDirectTurn(id: string, raw: Record<string, unknown> | null): void {
+    this.db.transaction(() => {
+      const tokens = normalizeUsage(raw);
+      const charged = tokens ? tokens.input + tokens.output : 0;
+      const state = tokens ? 'complete' : 'unknown';
+      this.db.prepare('INSERT OR IGNORE INTO auto_model_requests(id,account_id,run_key,state,charged,fingerprint) VALUES(?,?,?,?,?,?)').run(id, this.policy.key, this.policy.runKey, state, charged, '');
     });
   }
   complete(id: string, raw: Record<string, unknown> | null) {

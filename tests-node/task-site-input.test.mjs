@@ -142,7 +142,7 @@ test('CreateTaskDialog initializes autoDelivery from environment preference, per
   ];
   const f = await fixture('CreateTaskDialog', { resources: [resource()] }, undefined, environments);
   try {
-    const deliveryCheckbox = () => f.nodes().find(node => node.tag === 'input' && node.props.type === 'checkbox');
+    const deliveryCheckbox = () => f.nodes().find(node => node.tag === 'input' && node.props.type === 'checkbox' && node.parent && text(node.parent).includes('完成后自动跨环境交付'));
     assert.ok(deliveryCheckbox());
     assert.equal(deliveryCheckbox().checked, true);
     assert.ok(f.text().includes('默认开启'));
@@ -182,7 +182,7 @@ test('CreateTaskDialog initializes autoDelivery from environment preference, per
     site: { id: 'site-1', resourceId: 'resource', versionId: 'v1', environmentId: 'env-auto', siteId: 's1', name: 'Site', url: 'https://hk.test/', hasDelivery: true, deliveredUrl: 'https://demo.kooboo.de/', createdAt: 1 },
   }, undefined, environments);
   try {
-    assert.equal(delivered.nodes().find(node => node.tag === 'input' && node.props.type === 'checkbox'), undefined);
+    assert.equal(delivered.nodes().find(node => node.tag === 'input' && node.props.type === 'checkbox' && node.parent && text(node.parent).includes('完成后自动跨环境交付')), undefined);
     assert.ok(delivered.text().includes('该生成站已有跨环境交付记录'));
     const deliveredLink = delivered.nodes().find(node => node.tag === 'a' && node.props.href === 'https://demo.kooboo.de/');
     assert.ok(deliveredLink);

@@ -3,7 +3,7 @@ import { executeTemplateWorkflowEvaluation } from './template-workflow-evaluatio
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { effectiveReferenceUrl, type AutomationReport, type AutomationTask, type GeneratedSite, type MaterialFile } from '../../shared/automation.js';
+import { computeOverallScore, effectiveReferenceUrl, resolveEvaluationModel, type AutomationReport, type AutomationTask, type GeneratedSite, type MaterialFile } from '../../shared/automation.js';
 import { deriveEvaluationHumanSummary } from '../../shared/human-diagnostics.js';
 import { copyHarnessReferences } from './harness.js';
 import type { AutomationStore } from './store.js';
@@ -32,11 +32,11 @@ import { finishTemplateReassessment, prepareTemplateReassessment, validateRechec
 import { canUseBoundedHomepageEvaluation, executeBoundedHomepageEvaluation } from './bounded-evaluator.js';
 import { canUseBoundedSiteEvaluation, executeBoundedSiteEvaluation } from './bounded-site-evaluator.js';
 
-const humanSummarySchema=z.object({verdict:z.enum(['ready','needs-fixes','blocked','incomplete-check']),headline:z.string().trim().min(1).max(300),highlights:z.array(z.string().trim().min(1).max(300)).max(8),topFixes:z.array(z.string().trim().min(1).max(400)).max(8),unverifiedNote:z.string().trim().max(500).optional()}).strict();
-export const resultSchema=z.object({rechecks:z.array(z.object({id:z.string(),status:z.enum(['resolved','remaining','unverified']),reason:z.string().min(1).max(12000),evidence:z.array(z.string()).max(1000)}).strict()).max(1000).optional(),completeness:checksSchema.optional(),summary:z.string().min(1).max(20000),assessments:z.array(z.object({criterionId:z.string(),viewport:z.enum(['desktop','mobile','business']),score:z.number().min(0).max(100).nullable(),reason:z.string().min(1),evidence:z.array(z.string()),passed:z.boolean().nullable()}).strict()).max(90),issues:z.array(z.object({severity:z.enum(['critical','major','minor']),title:z.string(),detail:z.string(),evidence:z.array(z.string()).min(1)}).strict()).max(300),coverage:z.object({verified:z.array(z.string()),unverified:z.array(z.string()),outOfScope:z.array(z.string())}).strict(),humanSummary:humanSummarySchema.optional()}).strict();
+const humanSummarySchema=z.object({verdict:z.enum(['ready','needs-fixes','blocked','incomplete-check']),recommendedAction:z.enum(['PASS','REVISE','REGENERATE','HUMAN_REVIEW']).nullable().optional(),salesDemoReady:z.boolean().nullable().optional(),confidence:z.enum(['high','medium','low']).nullable().optional(),headline:z.string().trim().min(1).max(300),highlights:z.array(z.string().trim().min(1).max(300)).max(8),topFixes:z.array(z.string().trim().min(1).max(400)).max(8),unverifiedNote:z.string().trim().max(500).optional()}).strict();
+export const resultSchema=z.object({rechecks:z.array(z.object({id:z.string(),status:z.enum(['resolved','remaining','unverified']),reason:z.string().min(1).max(12000),evidence:z.array(z.string()).max(1000)}).strict()).max(1000).optional(),completeness:checksSchema.optional(),summary:z.string().min(1).max(20000),assessments:z.array(z.object({criterionId:z.string(),viewport:z.enum(['desktop','mobile','business']),score:z.number().min(0).max(100).nullable(),reason:z.string().min(1),evidence:z.array(z.string()),passed:z.boolean().nullable()}).strict()).max(90),issues:z.array(z.object({severity:z.enum(['critical','major','minor']),title:z.string(),detail:z.string(),section:z.string().min(1).max(200).nullable().optional(),fixInstruction:z.string().min(1).max(1000).nullable().optional(),evidence:z.array(z.string()).min(1)}).strict()).max(300),coverage:z.object({verified:z.array(z.string()),unverified:z.array(z.string()),outOfScope:z.array(z.string())}).strict(),humanSummary:humanSummarySchema.optional()}).strict();
 
-export { responsesBaseUrl,codexClient } from './codex-client.js';
-import { responsesBaseUrl,codexClient } from './codex-client.js';
+export { responsesBaseUrl,geminiBaseUrl,codexClient } from './codex-client.js';
+import { responsesBaseUrl,geminiBaseUrl,codexClient } from './codex-client.js';
 
 export function validateResult(raw:unknown,task:AutomationTask,files:MaterialFile[],threshold:number,referenceRequired=false,manifest?:RequirementManifest,observations?:Record<string,{url:string;role:string;viewport:string}>,targetBaseUrl?:string,pageAliases?:Readonly<Record<string,string>>,programEvidence?:CollectionProgramEvidence,sourceBaseUrl?:string):AutomationReport{
   const {completeness:rawChecks,...result}=resultSchema.parse(raw);
@@ -69,8 +69,11 @@ export function validateResult(raw:unknown,task:AutomationTask,files:MaterialFil
   const requiredFailed=result.assessments.some(a=>criteria.find(c=>c.id===a.criterionId)?.required&&a.passed===false);
   const unverified=completeness?.state==='unverified'||!expected.length||result.assessments.some(a=>a.score===null)||!!result.coverage.unverified.length;
   const failed=completeness?.state==='incomplete'||requiredFailed||scores.some(s=>s.value!==null&&s.value<threshold)||result.issues.some(i=>i.severity!=='minor');
-  const humanSummary=deriveEvaluationHumanSummary({summary:result.summary,quality:failed?'failed':unverified?'unverified':'passed',scores,issues:result.issues,coverage:result.coverage,assessments:result.assessments,humanSummary:result.humanSummary});
-  return {...result,...(completeness?{completeness}:{}),scores,quality:failed?'failed':unverified?'unverified':'passed',artifacts:files,humanSummary};
+  const overallScore=computeOverallScore(result.assessments,criteria);
+  const normalizedIssues=result.issues.map(({section,fixInstruction,...rest})=>({...rest,...(section?{section}:{}),...(fixInstruction?{fixInstruction}:{})}));
+  const normalizedHuman=result.humanSummary?{...result.humanSummary,recommendedAction:result.humanSummary.recommendedAction??undefined,salesDemoReady:result.humanSummary.salesDemoReady??undefined,confidence:result.humanSummary.confidence??undefined}:undefined;
+  const humanSummary=deriveEvaluationHumanSummary({summary:result.summary,quality:failed?'failed':unverified?'unverified':'passed',scores,issues:normalizedIssues,coverage:result.coverage,assessments:result.assessments,humanSummary:normalizedHuman});
+  return {...result,issues:normalizedIssues,...(completeness?{completeness}:{}),scores,overallScore,quality:failed?'failed':unverified?'unverified':'passed',artifacts:files,humanSummary};
 }
 
 function visualEvidenceContract(referenceRequired:boolean) {
@@ -217,12 +220,12 @@ export async function executeEvaluation(task:AutomationTask,store:AutomationStor
   const acceptedAssetGuidance=frozenCollectionAssetGapGuidance(task,store,directory);
   const renderedTargets=frozenCollectionRenderedTargets(task,store,directory),renderedGuidance=sourceRenderedEvaluationContract(renderedTargets)+sourceVisualEvaluationContract(input.files);
   const pageAliases=frozenCollectionPageAliases(task,store,directory),aliasGuidance=Object.keys(pageAliases).length?'\n清单template.samples中的u0001等采集ID应通过task.json.collectionPageAliases解析为真实路径，再到目标站按原路径及查询参数逐视口取证。该映射仅解释冻结样本身份，不修改清单或减少样本；sampledPaths可保留ID或填写对应真实路径，未知/歧义ID不能证明已验证。\n':'';
-  const settings=vault.automation();const runtime=vault.get();const configured=task.model?.endpoint||settings.evaluationEndpoint||runtime.model.endpoint;
+  const settings=vault.automation();const runtime=vault.get();const resolvedModel=resolveEvaluationModel(settings,runtime.model.endpoint,task.model);
   const work=resolve(directory,'automation-runs',task.id);mkdirSync(resolve(work,'evidence'),{recursive:true,mode:0o700});
   if(task.threadId&&task.threadId===task.generation?.conversationId){
-    task.threadId='';store.put(task);store.event(task.id,'已移除旧版本误写的 Kooboo 会话绑定；使用独立 Codex 会话恢复评测。');
+    task.threadId='';store.put(task);store.event(task.id,'已移除旧版本误写的 Kooboo 会话绑定；使用独立评测会话恢复评测。');
   }
-  const codexHome=resolve(directory,'codex-runtime');mkdirSync(codexHome,{recursive:true,mode:0o700});
+  const codexHome=resolve(directory,resolvedModel.backend==='agy'?'agy-runtime':'codex-runtime');mkdirSync(codexHome,{recursive:true,mode:0o700});
   const rootTask=store.root(task),parentTask=task.parentId?store.task(task.parentId):undefined;
   const siblingGenTask=!input.referenceUrl&&input.referenceTemplateId&&task.generatedSiteId
     ?store.tasks().find(item=>item.generatedSiteId===task.generatedSiteId&&item.kind==='generation'&&Boolean(item.generation?.referenceTemplate?.previewUrl||item.generation?.referenceTemplateSandbox?.previewUrl))
@@ -258,9 +261,17 @@ export async function executeEvaluation(task:AutomationTask,store:AutomationStor
     catch(error){clearCollectionProgramReview(task,store);store.event(task.id,'原模型提交未通过当前证据校验，将独立补评：'+(error instanceof Error?error.message:'提交无效'));}
     if(resumed){checkpointCollectionReport(task,resumed,store);await finishPendingCollectionReport(task,store,vault,directory,signal);clearCollectionProgramReview(task,store);store.event(task.id,'复用程序取证续跑前保存的模型提交，当前证据重新校验通过；未重复请求评分模型。');return;}
   }
-  if(!configured)throw new Error('请在系统设置填写评测 Responses 服务端点');
-  const endpoint=responsesBaseUrl(configured);
-  task.model={name:task.model?.name||settings.evaluationModel,endpoint};store.put(task);
+  if(resolvedModel.backend==='codex'){
+    if(!resolvedModel.endpoint)throw new Error('请在系统设置填写评测 Responses 服务端点');
+    const endpoint=responsesBaseUrl(resolvedModel.endpoint);
+    task.model={name:resolvedModel.name,endpoint};
+  }else{
+    const endpoint=resolvedModel.authMode==='gemini-api-key'&&resolvedModel.endpoint!=='https://generativelanguage.googleapis.com'
+      ?geminiBaseUrl(resolvedModel.endpoint)
+      :resolvedModel.endpoint;
+    task.model={name:resolvedModel.name,endpoint,backend:'agy',authMode:resolvedModel.authMode,effort:resolvedModel.effort};
+  }
+  store.put(task);
   if(sourceSnapshot)writeFileSync(resolve(work,'source-snapshot.json'),JSON.stringify({...sourceSnapshot,note:'来源证据按路径首次采集后冻结，采集时间见逐条观察；不是全站同一瞬间的原子快照。'},null,2),{mode:0o600});
   const browser=await (dependencies.openBrowser||evaluationBrowser)({target:site.url,reference:refOrContent,content:effectiveInput.contentUrl},work,signal,retained,files=>{task.artifacts=files;store.put(task);writeFileSync(resolve(work,'evidence-manifest.json'),JSON.stringify(files),{mode:0o600});},{taskId:task.id,siteRevision:task.siteRevision||'',inputVersionId:task.versionId,sourceSnapshotId:sourceSnapshot?.id,viewportEvidence:task.scenario==='site-template'&&!program});
   let usage:Awaited<ReturnType<typeof usageCapture>>|undefined,inspection:Awaited<ReturnType<typeof inspectionTools>>|undefined;
@@ -351,7 +362,7 @@ export async function executeEvaluation(task:AutomationTask,store:AutomationStor
     let final='',streamFailure:Error|undefined;
     for await(const event of stream.events){
       signal.throwIfAborted();
-      if(event.type==='thread.started'){task.threadId=event.thread_id;if(executionToken)store.evaluations.thread(task.id,executionToken,event.thread_id);store.put(task);store.event(task.id,'Codex 评测会话已启动');}
+      if(event.type==='thread.started'){task.threadId=event.thread_id;if(executionToken)store.evaluations.thread(task.id,executionToken,event.thread_id);store.put(task);store.event(task.id,resolvedModel.backend==='agy'?'Antigravity (agy) 评测会话已启动':'Codex 评测会话已启动');}
       else if(event.type==='turn.completed')capture.fallback(event.usage as unknown as Record<string,unknown>,usageStart);
       else if(event.type==='turn.failed')streamFailure=new Error(event.error.message);
       else if(event.type==='error')streamFailure=new Error(event.message);

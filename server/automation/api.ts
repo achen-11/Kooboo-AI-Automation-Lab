@@ -6,12 +6,13 @@ import { resolve } from 'node:path';
 import { AutomationStore } from './store.js';
 import type { Vault } from '../lib/vault.js';
 import { materialPath, uniqueMaterialPaths } from '../../shared/materials.js';
-import { scenarios, defaultFollowupSettings, defaultOptimizationPolicy, shouldEvaluateAfterGeneration, supportsAutomaticOptimization, type AutomationTask } from '../../shared/automation.js';
+import { scenarios, defaultAgySettings, defaultFollowupSettings, defaultOptimizationPolicy, resolveEvaluationModel, shouldEvaluateAfterGeneration, supportsAutomaticOptimization, type AutomationTask } from '../../shared/automation.js';
 import { stopOptimization } from './optimization.js';
 import { Conflict } from '../lib/store.js';
 import { queueDelivery, deliveryReceipt, inspectTaskDeliveryEligibility } from './delivery.js';
 import { resolveEnvironmentDelivery } from '../lib/delivery-config.js';
-import { probeCodex } from './probe.js';
+import { probeEvaluationModel } from './probe.js';
+import { getAgyStatus, installManagedAgy, launchAgyOAuthLogin } from './agy-runtime.js';
 import { brief, compactNotice, taskExecuting, taskSummary, canAdjustTaskSiteNames, canHandoffGenerationConversation, canSwitchGenerationConversation, canAnswerPendingInput, isConversationPayloadTooLarge } from '../../shared/task-presentation.js';
 import { registerExecutionLogApi } from './execution-log.js';
 import { completenessSettingsSchema } from './completeness.js';
@@ -75,8 +76,9 @@ export const ruleInput=z.object({name:z.string().trim().min(1).max(200),kind:z.e
 });
 const prompt=z.string().min(1).max(30000);
 const followupInput=z.object({enabled:z.boolean(),concurrency:z.number().int().min(1).max(3),maxAttempts:z.number().int().min(1).max(20),maxMinutes:z.number().int().min(1).max(120),maxTokens:z.number().int().min(1000).max(1000000000),maxRequests:z.number().int().min(1).max(1000).optional(),sop:z.string().trim().min(1).max(50000)});
-const optimizationInput=z.object({targetScore:z.number().min(1).max(100),maxRounds:z.number().int().min(1).max(10),maxCostCny:z.number().positive().max(1000000).nullable()});
-const settingsInput=z.object({showExecutionBrowser:z.boolean().optional(),completeness:completenessSettingsSchema.optional(),optimization:optimizationInput.extend({sop:z.string().trim().min(1).max(50000)}).optional(),followup:followupInput.default(defaultFollowupSettings),enabled:z.boolean(),autoEvaluate:z.boolean().default(true),generationConcurrency:z.number().int().min(1).max(10),evaluationConcurrency:z.number().int().min(1).max(5),timeoutMinutes:z.number().int().min(1).max(240),evaluationModel:z.string().trim().min(1).max(100),evaluationEndpoint:url,prompts:z.object({materials:prompt,migration:prompt,upgrade:prompt,'site-template':prompt,'app-template':prompt})});
+const optimizationInput=z.object({targetScore:z.number().min(1).max(100),maxRounds:z.number().int().min(1).max(10),maxCostCny:z.number().positive().max(1000000).nullable(),autoRegenerateOnReject:z.boolean().optional(),maxRegenerates:z.number().int().min(0).max(3).optional()});
+const agySettingsInput=z.object({authMode:z.enum(['oauth','gemini-api-key']),model:z.string().trim().min(1).max(120),effort:z.enum(['','low','medium','high','xhigh','max']).optional(),baseUrl:url.optional(),binaryPath:z.string().trim().max(500).optional()});
+const settingsInput=z.object({showExecutionBrowser:z.boolean().optional(),completeness:completenessSettingsSchema.optional(),optimization:optimizationInput.extend({sop:z.string().trim().min(1).max(50000)}).optional(),followup:followupInput.default(defaultFollowupSettings),enabled:z.boolean(),autoEvaluate:z.boolean().default(true),generationConcurrency:z.number().int().min(1).max(10),evaluationConcurrency:z.number().int().min(1).max(5),timeoutMinutes:z.number().int().min(1).max(240),evaluationBackend:z.enum(['codex','agy']).optional(),evaluationModel:z.string().trim().min(1).max(100),evaluationEndpoint:url,agy:agySettingsInput.optional(),prompts:z.object({materials:prompt,migration:prompt,upgrade:prompt,'site-template':prompt,'app-template':prompt})});
 const taskInput=z.object({resourceIds:z.array(uuid).min(1).max(1000).refine(ids=>new Set(ids).size===ids.length,'资源不能重复'),kind:z.enum(['generation','evaluation']),scope:z.enum(['homepage','site']),environmentId:z.string().max(100),siteName:siteNameSchema.optional(),subDomain:siteNameSchema.optional(),rootDomain:rootDomainSchema.optional(),generatedSiteId:uuid.optional(),requirements:z.string().max(100000).default(''),ruleId:uuid.optional(),parentId:uuid.optional(),collectionSnapshotId:uuid.optional(),collectionManifestId:uuid.optional(),autoEvaluate:z.boolean().optional(),autoDelivery:z.boolean().optional(),skipSourceTransfer:z.boolean().optional(),fallbackToMaterialsOnCloneFailure:z.boolean().optional(),optimization:optimizationInput.partial({maxRounds:true,maxCostCny:true}).optional()}).superRefine((input,ctx)=>{
   if(input.autoEvaluate===false&&input.optimization)ctx.addIssue({code:'custom',message:'开启自动优化时必须启用评测流程',path:['autoEvaluate']});
   if(input.autoEvaluate!==undefined&&input.kind!=='generation')ctx.addIssue({code:'custom',message:'自动评测开关仅适用于生成任务',path:['autoEvaluate']});
@@ -107,7 +109,7 @@ export function registerAutomationApi(app:FastifyInstance,store:AutomationStore,
   registerGenerationContextApi(app,store,vault,owns,directory);
   registerCollectionApi(app,store,directory,owns);
   registerCheckerChecksApi(app,store,directory);
-  let probing=false;
+  let probing=false,installingAgy=false;
   const confirmation=z.object({expectedUpdatedAt:z.number().int().nonnegative().optional()});
   function checkConfirmation(body:unknown,task:AutomationTask){
     const {expectedUpdatedAt}=confirmation.parse(body??{});
@@ -346,11 +348,30 @@ export function registerAutomationApi(app:FastifyInstance,store:AutomationStore,
   });
   app.get('/api/automation/prices',async()=>({items:store.usage.prices()}));
   app.post('/api/automation/prices',async(request,reply)=>{const rate=z.object({cached:z.number().min(0).max(100000),input:z.number().min(0).max(100000),output:z.number().min(0).max(100000)});const value=z.object({verifiedAt:z.number().int().positive(),effectiveFrom:z.number().int().min(Date.now()-60000).max(Date.now()+60000),source:url.refine(Boolean),currency:z.literal('CNY'),models:z.array(z.string().trim().min(1).max(200)).min(1).max(100),peak:rate,offpeak:rate,holidays:z.record(z.string().regex(/^20[0-9]{2}$/),z.array(z.string().regex(/^20[0-9]{2}-[0-9]{2}-[0-9]{2}$/)).max(366))}).superRefine((v,ctx)=>{for(const[year,dates]of Object.entries(v.holidays))for(const date of dates)if(!date.startsWith(year)||!Number.isFinite(Date.parse(date))||new Date(date).toISOString().slice(0,10)!==date)ctx.addIssue({code:'custom',message:'节假日日历含无效日期'});}).parse(request.body);return reply.code(201).send(store.usage.publish(value));});
-  app.post('/api/automation/model/test',async(_request,reply)=>{
-    if(probing)return reply.code(409).send({error:'已有 Codex 连接测试在执行'});
+  app.get('/api/automation/agy/status',async()=>getAgyStatus(vault,directory));
+  app.post('/api/automation/agy/install',async(request,reply)=>{
+    if(installingAgy)return reply.code(409).send({error:'正在安装 agy CLI，请等待当前安装完成'});
+    installingAgy=true;
+    try{
+      const body=z.object({force:z.boolean().optional()}).optional().parse(request.body);
+      await installManagedAgy(directory,{force:Boolean(body?.force)});
+      return await getAgyStatus(vault,directory);
+    }finally{installingAgy=false;}
+  });
+  app.post('/api/automation/agy/oauth-login',async()=>launchAgyOAuthLogin(vault,directory));
+  app.post('/api/automation/model/test',async(request,reply)=>{
+    if(probing)return reply.code(409).send({error:'已有评测模型连接测试在执行'});
     probing=true;
-    try{return await probeCodex(vault,directory);}
-    catch(error){let detail=error instanceof Error?error.message:'Codex 测试失败';const key=vault.get().model.apiKey;if(key)detail=detail.replaceAll(key,'[已隐藏]');return reply.code(422).send({error:detail.replace(/Bearer\s+[^\s"',;]+/gi,'Bearer [已隐藏]').slice(0,2000)});}
+    try{
+      const body=z.object({backend:z.enum(['codex','agy']).optional(),authMode:z.enum(['oauth','gemini-api-key']).optional(),model:z.string().trim().max(120).optional()}).optional().parse(request.body);
+      return await probeEvaluationModel(vault,directory,body);
+    }
+    catch(error){
+      let detail=error instanceof Error?error.message:'评测模型测试失败';
+      const runtime=vault.get();
+      for(const secret of [runtime.model.apiKey,runtime.agyAuth?.geminiApiKey])if(secret)detail=detail.replaceAll(secret,'[已隐藏]');
+      return reply.code(422).send({error:detail.replace(/Bearer\s+[^\s"',;]+/gi,'Bearer [已隐藏]').replace(/(x-goog-api-key['":\s]+)[^\s"',;}]+/gi,'$1[已隐藏]').slice(0,2000)});
+    }
     finally{probing=false;}
   });
   app.post('/api/automation/tasks',async(request,reply)=>{
@@ -436,7 +457,7 @@ export function registerAutomationApi(app:FastifyInstance,store:AutomationStore,
     const hasForceableGenSite=Boolean(task.kind==='generation'&&task.generatedSiteId&&task.stopped&&hasAccessibleSiteUrl(siteUrl));
     const deliveryEnabled=Boolean(((task.kind==='evaluation'||evaluation||task.autoDelivery||(task.kind==='generation'&&task.generatedSiteId&&task.status==='completed')||hasForceableGenSite)&&envDeliveryEnabled)||deliveryHeader?.delivery);
     const currentDeliveryHeader=deliveryHeader&&(!siteState||!deliveryHeader.generatedSiteId||deliveryHeader.siteRevision===siteState.revision)?deliveryHeader:undefined;
-    let canForceDeliver=false;let forceDeliverTaskId='';
+    let canDeliver=false;let deliverTaskId='';let canForceDeliver=false;let forceDeliverTaskId='';
     if(!currentDeliveryHeader?.delivery&&!disposition&&envDeliveryEnabled&&hasAccessibleSiteUrl(siteUrl)){
       const fullTask=store.task(task.id,false);
       if(fullTask){
@@ -445,10 +466,11 @@ export function registerAutomationApi(app:FastifyInstance,store:AutomationStore,
         const currentFullReport=store.currentReport(fullTask);
         const target=fullTask.kind==='evaluation'?fullTask:(currentFullReport||completedEval||fullTask);
         const elig=inspectTaskDeliveryEligibility(target,store,vault,owns);
+        if(elig.canDeliver){canDeliver=true;deliverTaskId=target.id;}
         if(elig.canForceDeliver){canForceDeliver=true;forceDeliverTaskId=target.id;}
       }
     }
-    return {task:summaries.get(task.id),evaluation:evaluation?summaries.get(evaluation.id):null,active:active?summaries.get(active.id):null,currentReportId:store.currentReportHeader(task)?.id||null,deliveryEnabled,...(canForceDeliver?{canForceDeliver:true,forceDeliverTaskId}:{}),...(currentDeliveryHeader?.delivery?{delivery:{taskId:currentDeliveryHeader.id,status:currentDeliveryHeader.delivery.status,...(currentDeliveryHeader.delivery.targetUrl?{targetUrl:currentDeliveryHeader.delivery.targetUrl}:{})}}:{}),canCompareLive,...(disposition?{disposition}:{}),...(resourceDisposition?{resourceDisposition}:{}),...(workflowActive?{workflowActive}:{}),latest:latest?{...latest,message:brief(latest.message),taskId:latestId}:null};
+    return {task:summaries.get(task.id),evaluation:evaluation?summaries.get(evaluation.id):null,active:active?summaries.get(active.id):null,currentReportId:store.currentReportHeader(task)?.id||null,deliveryEnabled,...(canDeliver?{canDeliver:true,deliverTaskId}:{}),...(canForceDeliver?{canForceDeliver:true,forceDeliverTaskId}:{}),...(currentDeliveryHeader?.delivery?{delivery:{taskId:currentDeliveryHeader.id,status:currentDeliveryHeader.delivery.status,...(currentDeliveryHeader.delivery.targetUrl?{targetUrl:currentDeliveryHeader.delivery.targetUrl}:{})}}:{}),canCompareLive,...(disposition?{disposition}:{}),...(resourceDisposition?{resourceDisposition}:{}),...(workflowActive?{workflowActive}:{}),latest:latest?{...latest,message:brief(latest.message),taskId:latestId}:null};
   });
   app.get('/api/automation/tasks/:id/usage',async(request,reply)=>{
     const {id}=params.parse(request.params),task=store.task(id);
@@ -570,7 +592,8 @@ export function registerAutomationApi(app:FastifyInstance,store:AutomationStore,
       evaluation.siteRevision ||= randomUUID();store.publishSiteReport(evaluation);store.put(evaluation);task.siteRevision=evaluation.siteRevision;task.evaluationTaskId=evaluation.id;
       task.rule=structuredClone(evaluation.rule);
       if(task.autonomy){task.autonomy.policy.hardMaxRounds=policy.maxRounds;if(policy.maxCostCny!==null)task.autonomy.policy.hardCostCny=policy.maxCostCny;}
-      task.model=evaluation.model||{name:vault.automation().evaluationModel,endpoint:executionSettings().evaluationEndpoint};
+      const resolvedModel=resolveEvaluationModel(vault.automation(),vault.get().model.endpoint,evaluation.model);
+      task.model=evaluation.model||(resolvedModel.backend==='agy'?{name:resolvedModel.name,endpoint:resolvedModel.endpoint,backend:'agy',authMode:resolvedModel.authMode,effort:resolvedModel.effort}:{name:resolvedModel.name,endpoint:executionSettings().evaluationEndpoint});
       task.optimization={policy:{...(vault.automation().optimization||defaultOptimizationPolicy),...policy},state:'waiting-evaluation',rounds:[{number:0,revision:task.siteRevision,generationTaskId:task.id,evaluationTaskId:evaluation.id,startedAt:Date.now()}],activeTaskId:evaluation.id,currentRevision:task.siteRevision,reportId:evaluation.id,noImprovement:0,reason:'',nextSteps:[],recoveryPolicy:structuredClone(vault.automation().followup),threshold:vault.get().threshold};
       store.put(task);store.event(id,'操作者明确开启自动优化；原站、输入、规则与初评报告保留。');
     });return taskSummary(task);

@@ -65,6 +65,11 @@ export function advanceOptimization(task: AutomationTask, store: AutomationStore
   }
   const generation=store.task(round.generationTaskId);
   if(!generation||generation.status!=='completed'||!generation.stopped)return;
+  if(round.mode==='regenerate'&&generation.generatedSiteId&&task.generatedSiteId!==generation.generatedSiteId){
+    task.generatedSiteId=generation.generatedSiteId;
+    task.siteUrl=generation.siteUrl;
+    store.put(task);
+  }
   if(!round.evaluationTaskId){
     const evaluation=store.ensureEvaluation(generation,settings);round.evaluationTaskId=evaluation.id;run.activeTaskId=evaluation.id;task.evaluationTaskId=evaluation.id;run.state='waiting-evaluation';store.put(task);
   }
@@ -153,6 +158,72 @@ export function applyOptimizationAction(task: AutomationTask, action: FollowupAc
   const run=task.optimization!;
   if(run.state!=='planning')throw new Conflict('当前不处于质量分析阶段');
   if(action.action==='interrupt'){stopOptimization(task,store,action.reason,action.nextSteps||['查看本轮报告与问题后决定后续任务。']);return;}
+  if(action.action==='regenerate'){
+    const maxRegenerates=run.policy.maxRegenerates??1;
+    if(run.policy.autoRegenerateOnReject!==true||(run.regenerateCount||0)>=maxRegenerates){
+      throw new Conflict('当前策略未允许自动推翻重建或已达到最大重建次数上限');
+    }
+    if(!action.message?.trim())throw new Conflict('推翻重建需要明确的重建方向与避坑清单');
+    const budget=optimizationBudgetReason(task,store);if(budget){stopOptimization(task,store,budget,['查看费用明细并核算预算。']);return;}
+    const round=run.rounds.at(-1)!;
+    const limit=roundLimit(task);if(limit!==undefined&&round.number>=limit){stopOptimization(task,store,'已达到最多修复轮数。');return;}
+    const original=store.task(round.generationTaskId)||task;
+    if(!original.stopped&&!(original.id===task.id&&task.followup?.executionStopped)){
+      throw new Conflict('缺少已停止的原生成任务检查点，暂不能开启推翻重建');
+    }
+    const version=store.version(task.versionId);
+    const rebuildSubDomain=version?.subDomain
+      ?`${version.subDomain}-r${round.number+1}`.slice(0,63)
+      :undefined;
+    store.db.transaction(()=>{
+      const child=store.create({
+        resourceIds:[task.resourceId],
+        kind:'generation',
+        scope:task.scope,
+        environmentId:task.environmentId,
+        requirements:action.message!,
+        parentId:task.id,
+        versionId:task.versionId,
+        ruleSnapshot:task.rule!,
+        optimizationRootId:task.id,
+        optimizationRound:round.number+1,
+        rootDomain:original.generation?.rootDomain||version?.rootDomain,
+        ...(rebuildSubDomain?{subDomain:rebuildSubDomain}:{}),
+        skipSourceTransfer:original.generation?.skipSourceTransfer,
+        fallbackToMaterialsOnCloneFailure:original.generation?.fallbackToMaterialsOnCloneFailure,
+      },settings)[0];
+      child.message=`[第 ${round.number+1} 轮推翻重建] 上一轮站点已保留作历史对比（本轮不修改旧站，将从零新建干净站点并避免重蹈覆辙）。\n\n本次重建要求与避坑清单：\n${action.message}\n\n${child.message}`;
+      child.model=task.model;
+      child.siteRevision=randomUUID();
+      if(run.reportId){
+        child.repairEvidence={reportId:run.reportId,files:action.imageEvidence||[]};
+      }
+      store.put(child);
+      run.regenerateCount=(run.regenerateCount||0)+1;
+      run.rounds.push({
+        number:round.number+1,
+        mode:'regenerate',
+        revision:child.siteRevision,
+        generationTaskId:child.id,
+        sourceReportId:run.reportId!,
+        brief:child.message,
+        ...(action.imageEvidence?.length?{images:action.imageEvidence}:{}),
+        startedAt:Date.now(),
+      });
+      run.currentRevision=child.siteRevision;
+      run.reportId=null;
+      run.activeTaskId=child.id;
+      run.state='repairing';
+      task.evaluationTaskId=undefined;
+      task.status='completed';
+      task.error='';
+      task.stage='optimization';
+      if(task.followup)task.followup.state='resolved';
+      store.put(task);
+      store.event(task.id,`已触发推翻重建（第 ${run.regenerateCount}/${maxRegenerates} 次，轮次 ${round.number+1}）并创建全新生成任务 ${child.id}；旧站点与历史报告保留对照。`);
+    });
+    return;
+  }
   const collecting=action.action==='collect',objective=collecting?validateRecollectionAction(task,action,task.followup?.reportObservations||{}):undefined;
   if(collecting&&!directory)throw new Conflict('定向补采缺少平台资料目录');
   if(!collecting&&(action.action!=='repair'||!action.message?.trim()||!action.progress||!action.imageEvidence?.length))throw new Conflict('质量优化需要明确修复委托、图片与改善分析');

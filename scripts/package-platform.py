@@ -59,7 +59,7 @@ def collect_sources(root):
     # These resources are required at runtime, even though TypeScript does not compile them.
     for name in ('sop/automation-collection-v1/README.md', 'engines/site-harvest/bridge.py',
                  'engines/site-harvest/requirements.lock', 'scripts/install-collection.mjs',
-                 'docs/DEPLOYMENT_AND_HANDOFF.md'):
+                 'scripts/install-agy.mjs', 'docs/DEPLOYMENT_AND_HANDOFF.md'):
         if name not in files:
             raise RuntimeError(f'缺少运行组件：{name}')
     return files
@@ -170,6 +170,7 @@ def main():
             'uncommittedPaths': status.splitlines(),
             'runtime': {'node': '>=24', 'collectionPython': '3.12',
                         'installOnDestination': ['npm ci', 'npm run install:browser'],
+                        'agySetup': 'npm run install:agy',
                         'collectionSetup': 'npm run install:collection'},
             'acceptance': {'fullSiteCompleteness': 'pending', 'aiApp': 'pending',
                            'windowsRealRun': 'pending', 'modelAndRemoteRun': 'not-run-by-packager'},

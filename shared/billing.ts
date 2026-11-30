@@ -1,4 +1,4 @@
-export type UsageSource = 'kooboo'|'codex';
+export type UsageSource = 'kooboo'|'codex'|'agy';
 export type UsageStage = 'generation'|'followup'|'evaluation'|'delivery'|'experience'|'planning';
 export type UsageBreakdownStage = UsageStage | 'repair';
 export type UsagePageEntry = Omit<UsageEntry, 'stage'> & { stage: UsageBreakdownStage };

@@ -1,12 +1,12 @@
 <script setup lang="ts">
-import { ChevronRight, Plus, Trash2, Save, Pencil, History, Check, LoaderCircle } from '@lucide/vue';
+import { ChevronRight, Plus, Trash2, Save, Pencil, History, Check, LoaderCircle, Sparkles, X } from '@lucide/vue';
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import BaseSelect from '../../components/BaseSelect.vue';
 import TemplateChecklistManager from './TemplateChecklistManager.vue';
 import CheckerChecksManager from './CheckerChecksManager.vue';
 import { api, message, formatDate } from '../../api';
 import { notify } from '../../lib/notifications';
-import { activeScenarios, scenarios, type AutomationRule } from '../../../../shared/automation';
+import { activeScenarios, SALES_DEMO_UPGRADE_RULE_PRESET, scenarios, type AutomationRule } from '../../../../shared/automation';
 
 const section = ref<'template-checklists' | 'scoring-rules' | 'checker-checks'>('scoring-rules');
 const checklistManager = ref<InstanceType<typeof TemplateChecklistManager>>();
@@ -56,6 +56,30 @@ function edit() {
   form.value.name += ' · 新版本';
   saved.value = JSON.stringify(form.value);
   editing.value = true;
+  error.value = '';
+}
+
+function loadSalesDemoPreset() {
+  form.value = {
+    name: SALES_DEMO_UPGRADE_RULE_PRESET.name,
+    kind: SALES_DEMO_UPGRADE_RULE_PRESET.kind,
+    scenarios: [...(SALES_DEMO_UPGRADE_RULE_PRESET.scenarios || ['upgrade', 'migration', 'materials'])],
+    sop: SALES_DEMO_UPGRADE_RULE_PRESET.sop,
+    references: SALES_DEMO_UPGRADE_RULE_PRESET.references,
+    criteria: SALES_DEMO_UPGRADE_RULE_PRESET.criteria.map(c => ({
+      ...c,
+      viewports: [...c.viewports],
+      scopes: [...c.scopes],
+    })),
+  };
+  saved.value = '';
+  editing.value = true;
+  error.value = '';
+  notify.info('已载入欧美商业首页销售 Demo 预设，可按需微调后点击“保存并启用”。');
+}
+
+function cancelEdit() {
+  editing.value = false;
   error.value = '';
 }
 
@@ -142,8 +166,10 @@ onUnmounted(() => window.removeEventListener('beforeunload', beforeUnload));
     </div>
     <div v-if="section === 'scoring-rules'" class="toolbar-actions">
       <button v-if="!editing && hasDraft" class="button secondary" @click="restore"><History :size="16" />恢复草稿</button>
+      <button v-if="!editing" class="button secondary" @click="loadSalesDemoPreset"><Sparkles :size="15" />载入销售 Demo 预设</button>
       <button v-if="!editing" class="button primary" :disabled="!selectedRule" @click="edit"><Pencil :size="16" />编辑为新版本</button>
       <template v-else>
+        <button type="button" class="button secondary" :disabled="busy" @click="cancelEdit"><X :size="16" />取消</button>
         <button class="button secondary" @click="saveDraft"><Save :size="16" />保存草稿</button>
         <button class="button primary" :disabled="busy || total !== 100 || !form.criteria.length" form="automation-rule-form">
           <LoaderCircle v-if="busy" class="spin" :size="16" /><Check v-else :size="16" />保存并启用
@@ -182,8 +208,12 @@ onUnmounted(() => window.removeEventListener('beforeunload', beforeUnload));
     </button>
   </div>
 
-  <CheckerChecksManager v-show="section === 'checker-checks'" ref="checksManager" />
-  <TemplateChecklistManager v-show="section === 'template-checklists'" ref="checklistManager" />
+  <div v-show="section === 'checker-checks'">
+    <CheckerChecksManager ref="checksManager" />
+  </div>
+  <div v-show="section === 'template-checklists'">
+    <TemplateChecklistManager ref="checklistManager" />
+  </div>
 
   <div v-show="section === 'scoring-rules'">
     <p v-if="error" class="alert error" role="alert">{{ error }}</p>
@@ -231,7 +261,7 @@ onUnmounted(() => window.removeEventListener('beforeunload', beforeUnload));
     </template>
 
     <form v-else id="automation-rule-form" @submit.prevent="publish">
-      <section class="panel settings-panel">
+      <section class="panel settings-panel rule-meta-panel">
         <div class="criterion-options">
           <span>适用场景</span>
           <label v-for="[key, label] in editableRuleScenarios" :key="key" class="check-label">
@@ -255,7 +285,7 @@ onUnmounted(() => window.removeEventListener('beforeunload', beforeUnload));
           </div>
           <div class="form-grid three-columns">
             <label class="field"><span>指标名称</span><input v-model="c.label" class="input" required maxlength="100" /></label>
-            <label class="field"><span>指标 ID</span><input v-model="c.id" class="input" pattern="[a-z][a-z0-9-]{0,60}" required /></label>
+            <label class="field"><span>指标 ID</span><input v-model="c.id" class="input" pattern="[a-z][a-z0-9\-]{0,60}" required /></label>
             <label class="field"><span>权重 %</span><input v-model.number="c.weight" class="input" type="number" min="0" max="100" step="0.1" required /></label>
           </div>
           <label class="field"><span>审核标准</span><textarea v-model="c.instruction" class="input" rows="3" required /></label>
@@ -281,3 +311,7 @@ onUnmounted(() => window.removeEventListener('beforeunload', beforeUnload));
     </form>
   </div>
 </template>
+
+<style scoped>
+.rule-meta-panel { display: flex; flex-direction: column; gap: 16px; }
+</style>

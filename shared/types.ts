@@ -132,10 +132,23 @@ export interface Evaluation {
     runId: string;
   } | null;
 }
+export interface AgyRuntimeStatus {
+  installed: boolean;
+  source: 'custom' | 'managed' | 'system' | 'missing';
+  binaryPath: string;
+  version: string;
+  oauthReady: boolean;
+  oauthError: string;
+  hasGeminiApiKey: boolean;
+  models: Array<{ slug: string; label: string }>;
+  platform: string;
+  managedBinDir: string;
+}
 export interface RuntimeSettings {
   updateSource?: import('./update.js').UpdateSource;
   automation?: import('./automation.js').AutomationSettings;
   deliveryDefaults?: { endpoint: string; token: string };
+  agyAuth?: { geminiApiKey: string };
   threshold: number;
   paused: boolean;
   execution: { timeoutSeconds: number; captureAttempts: number };
@@ -152,8 +165,9 @@ export interface PublicDeliveryDefaults {
   reusableEnvironmentName?: string;
   reusableEnvironmentId?: string;
 }
-export interface PublicSettings extends Omit<RuntimeSettings, 'model' | 'environments' | 'updateSource' | 'deliveryDefaults'> {
+export interface PublicSettings extends Omit<RuntimeSettings, 'model' | 'environments' | 'updateSource' | 'deliveryDefaults' | 'agyAuth'> {
   deliveryDefaults: PublicDeliveryDefaults;
+  agyAuth: { hasGeminiApiKey: boolean };
   model: Omit<RuntimeSettings['model'], 'apiKey'> & { hasApiKey: boolean };
   environments: (Omit<RuntimeSettings['environments'][number], 'token'|'delivery'> & { hasToken: boolean; delivery?:import('./automation.js').DeliveryPolicy & {hasToken:boolean; hasCustomToken:boolean; effectiveEndpoint:string} })[];
   credentials: { ingestToken: string; readToken: string };

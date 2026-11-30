@@ -5,6 +5,7 @@ import type { Thread, ThreadOptions } from '@openai/codex-sdk';
 import { z } from 'zod';
 import {
   optimizationScenarioGuidance,
+  resolveEvaluationModel,
   type AutomationTask,
   type FollowupAction,
 } from '../../shared/automation.js';
@@ -30,7 +31,7 @@ const MAX_BOUNDED_PLANNING_IMAGE_BYTES = 16 * 1024 * 1024;
 
 export const boundedOptimizationDecisionSchema = z
   .object({
-    action: z.enum(['repair', 'interrupt']),
+    action: z.enum(['repair', 'regenerate', 'interrupt']),
     reason: z.string().trim().min(1).max(4000),
     message: z.string().trim().max(12000).nullable(),
     imageEvidence: z.array(z.string().trim().min(1)).max(MAX_BOUNDED_PLANNING_IMAGES).nullable(),
@@ -250,8 +251,9 @@ export async function executeBoundedOptimizationPlanning(params: {
   try {
     usage = await usageCapture(task.id, 'followup', store, vault, signal, policy);
     const codex = createClient(vault, directory, { ...usage.env }, task.model || undefined);
+    const resolvedModel = resolveEvaluationModel(vault.automation(), vault.get().model.endpoint, task.model);
     const threadOptions = {
-      model: task.model?.name || vault.automation().evaluationModel,
+      model: resolvedModel.name,
       workingDirectory: work,
       skipGitRepoCheck: true,
       sandboxMode: 'read-only' as const,
@@ -261,6 +263,19 @@ export async function executeBoundedOptimizationPlanning(params: {
     };
 
     const currentReport = quality.current.report!;
+    const maxRegenerates = task.optimization.policy.maxRegenerates ?? 1;
+    const autoRegenerateAllowed =
+      task.optimization.policy.autoRegenerateOnReject === true &&
+      (task.optimization.regenerateCount || 0) < maxRegenerates;
+    const overallScoreLabel =
+      typeof currentReport.overallScore === 'number' ? String(currentReport.overallScore) : '未计算';
+    const humanDecisionLine = currentReport.humanSummary
+      ? `- 审核建议：verdict=${currentReport.humanSummary.verdict} | recommendedAction=${currentReport.humanSummary.recommendedAction || '未指定'} | salesDemoReady=${
+          currentReport.humanSummary.salesDemoReady === undefined
+            ? '未指定'
+            : currentReport.humanSummary.salesDemoReady
+        } | confidence=${currentReport.humanSummary.confidence || '未指定'}`
+      : '';
     const gapsToTarget = ['desktop', 'mobile']
       .map(vp => {
         const val = currentReport.scores.find(s => s.viewport === vp)?.value;
@@ -274,7 +289,7 @@ export async function executeBoundedOptimizationPlanning(params: {
     const promptSections = [
       `你是站点持续优化规划 Agent（有界只读单步模式）。`,
       `【硬性约束】`,
-      `- 严禁调用任何 shell 工具、读取文件系统或发起网络请求；所有报告事实与真实截图（local_image）已在本消息完整提供，请直接思考并在本轮返回严格符合 JSON Schema 的中文决策。`,
+      `- 严禁调用任何 shell 工具、探测其他文件或发起网络请求；所有报告事实与真实截图（local_image）已在本消息提供（若消息末尾附带本地截图文件路径清单，仅允许调用 read_file 查看这些截图），请在本轮返回严格符合 JSON Schema 的中文决策。`,
       `- 内部思考保持简洁紧凑，直击高影响问题、保留约束与精确改进建议。`,
       ``,
       `【优化规范与场景约束】`,
@@ -283,7 +298,13 @@ export async function executeBoundedOptimizationPlanning(params: {
       ``,
       `【当前目标与轮次】`,
       `- 站点：${site?.url || task.siteUrl || '未记录'} | 场景：${task.scenario} | 范围：${task.scope}`,
-      `- 双端目标分：${task.optimization.policy.targetScore} | 当前得分：${gapsToTarget} | 已完成修复轮次：${roundNumber}/${task.optimization.policy.maxRounds}`,
+      `- 双端目标分：${task.optimization.policy.targetScore} | 综合加权分：${overallScoreLabel} | 当前分端得分：${gapsToTarget} | 已完成修复轮次：${roundNumber}/${task.optimization.policy.maxRounds}`,
+      ...(humanDecisionLine ? [humanDecisionLine] : []),
+      `- 自动推翻重建策略：${
+        autoRegenerateAllowed
+          ? `已开启（已用 ${task.optimization.regenerateCount || 0}/${maxRegenerates} 次）：若报告 recommendedAction=REGENERATE，或存在整体结构失真、严重廉价模板感/AI套壳、无法靠局部补丁挽救的布局崩坏，应选择 action="regenerate" 从零新建干净站点并避免重蹈覆辙`
+          : `未启用或已达上限（autoRegenerateOnReject=${Boolean(task.optimization.policy.autoRegenerateOnReject)}, 已用 ${task.optimization.regenerateCount || 0}/${maxRegenerates} 次）：严禁返回 action="regenerate"，只能在 action="repair" 或 action="interrupt" 中二选一`
+      }`,
       `- 原需求摘要：${(version?.description || task.message || '').trim().slice(0, 2000) || '（无）'}`,
       ...(clonedSource
         ? [
@@ -312,7 +333,9 @@ export async function executeBoundedOptimizationPlanning(params: {
               .slice(0, 20)
               .map(
                 (i, idx) =>
-                  `  ${idx + 1}. [${i.severity}] ${i.title}｜${i.detail.slice(0, 260)}｜证据=[${i.evidence.join(', ')}]`,
+                  `  ${idx + 1}. [${i.severity}]${i.section ? `[${i.section}]` : ''} ${i.title}｜${i.detail.slice(0, 260)}${
+                    i.fixInstruction ? `｜修改指令=${i.fixInstruction.slice(0, 200)}` : ''
+                  }｜证据=[${i.evidence.join(', ')}]`,
               )
               .join('\n')
           : '  （无）'
@@ -337,7 +360,7 @@ export async function executeBoundedOptimizationPlanning(params: {
       ),
       `注意：当 action="repair" 时，imageEvidence 必须填 1–${MAX_BOUNDED_PLANNING_IMAGES} 个来自“本轮 current”的裸 PNG 文件名（${currentEvidenceNames.join(', ')}），progress 与 message 必填且 nextSteps/userSummary 填 null；${
         roundNumber === 0 ? '本轮为初评基线，progress.improved 必须为 false；' : ''
-      }当 action="interrupt" 时，nextSteps 与 userSummary 必填，message/imageEvidence/progress 填 null。`,
+      }当 action="regenerate" 时（仅当自动推翻重建策略已开启时可用），message 必填明确从零重建方向与避坑清单，imageEvidence 可选填本轮 PNG 文件名或填 null，nextSteps/userSummary 填 null；当 action="interrupt" 时，nextSteps 与 userSummary 必填，message/imageEvidence/progress 填 null。`,
     ]
       .filter(Boolean)
       .join('\n');
@@ -357,6 +380,20 @@ export async function executeBoundedOptimizationPlanning(params: {
         if (!ev.length) {
           errors.push('action="repair" 时 imageEvidence 至少引用 1 张本轮 PNG 文件名');
         } else {
+          const invalid = ev.filter(name => !currentEvidenceSet.has(name));
+          if (invalid.length) {
+            errors.push(`imageEvidence 含非本轮合法文件名：${invalid.join(', ')}`);
+          }
+        }
+      } else if (parsed.action === 'regenerate') {
+        if (!autoRegenerateAllowed) {
+          errors.push('当前策略未开启自动推翻重建或已达到最大重建次数上限，不能提交 action="regenerate"，请改用 repair 或 interrupt');
+        }
+        if (!parsed.message?.trim()) {
+          errors.push('action="regenerate" 时 message 不能为空，必须给出明确的重构方向与避坑清单');
+        }
+        const ev = parsed.imageEvidence || [];
+        if (ev.length) {
           const invalid = ev.filter(name => !currentEvidenceSet.has(name));
           if (invalid.length) {
             errors.push(`imageEvidence 含非本轮合法文件名：${invalid.join(', ')}`);
@@ -384,13 +421,31 @@ export async function executeBoundedOptimizationPlanning(params: {
                 improved: roundNumber === 0 ? false : parsed.progress!.improved,
               },
             }
-          : {
-              action: 'interrupt',
-              reason: parsed.reason,
-              evidence: [hostTaskEvidenceId, hostReportEvidenceId],
-              nextSteps: parsed.nextSteps!,
-              userSummary: parsed.userSummary!,
-            };
+          : parsed.action === 'regenerate'
+            ? {
+                action: 'regenerate',
+                reason: parsed.reason,
+                evidence: [hostTaskEvidenceId, hostReportEvidenceId],
+                message: parsed.message!.trim(),
+                ...(parsed.imageEvidence?.length
+                  ? { imageEvidence: [...new Set(parsed.imageEvidence)] }
+                  : {}),
+                ...(parsed.progress
+                  ? {
+                      progress: {
+                        ...parsed.progress,
+                        improved: false,
+                      },
+                    }
+                  : {}),
+              }
+            : {
+                action: 'interrupt',
+                reason: parsed.reason,
+                evidence: [hostTaskEvidenceId, hostReportEvidenceId],
+                nextSteps: parsed.nextSteps!,
+                userSummary: parsed.userSummary!,
+              };
 
       return validateAction(normalized, currentEvidenceNames, observations);
     };

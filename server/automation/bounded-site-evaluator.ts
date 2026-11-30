@@ -881,6 +881,8 @@ export async function executeBoundedSiteEvaluation(params: {
           scope: task.scope,
           siteUrl: site.url,
           description: input.description || task.message || '',
+          ruleSop: task.rule?.sop,
+          ruleReferences: task.rule?.references,
           criteria: visualCriteria,
           presetOutOfScope,
           precheckDigest: formatPrecheckDigest(batch.prechecks),
@@ -1178,13 +1180,23 @@ export async function executeBoundedSiteEvaluation(params: {
 
   const combinedSummary = allTurnOutputs.map(o => o.summary.trim()).filter(Boolean).join('\n\n').slice(0, 20000);
   const mergedHumanInput = mergeBoundedHumanSummary(
-    allTurnOutputs.map(o => ({
-      verdict: o.humanSummary.verdict,
-      headline: o.humanSummary.headline,
-      highlights: o.humanSummary.highlights,
-      topFixes: o.humanSummary.topFixes,
-      ...(o.humanSummary.unverifiedNote ? { unverifiedNote: o.humanSummary.unverifiedNote } : {}),
-    })),
+    allTurnOutputs.map(o => {
+      const hs = o.humanSummary;
+      return {
+        verdict: hs.verdict,
+        ...('recommendedAction' in hs && hs.recommendedAction
+          ? { recommendedAction: hs.recommendedAction }
+          : {}),
+        ...('salesDemoReady' in hs && typeof hs.salesDemoReady === 'boolean'
+          ? { salesDemoReady: hs.salesDemoReady }
+          : {}),
+        ...('confidence' in hs && hs.confidence ? { confidence: hs.confidence } : {}),
+        headline: hs.headline,
+        highlights: hs.highlights,
+        topFixes: hs.topFixes,
+        ...(hs.unverifiedNote ? { unverifiedNote: hs.unverifiedNote } : {}),
+      };
+    }),
     'passed',
   );
 
@@ -1239,6 +1251,8 @@ export async function executeBoundedSiteEvaluation(params: {
     severity: issue.severity,
     title: issue.title,
     detail: issue.ruleId ? `[${issue.ruleId}] ${issue.detail}` : issue.detail,
+    ...(issue.section ? { section: issue.section } : {}),
+    ...(issue.fixInstruction ? { fixInstruction: issue.fixInstruction } : {}),
     evidence: issue.evidence,
   }));
 
@@ -1258,6 +1272,7 @@ export async function executeBoundedSiteEvaluation(params: {
     issues: reportIssues,
     coverage: verdict.coverage,
     scores: verdict.scores,
+    overallScore: verdict.overallScore,
     quality: verdict.quality,
     artifacts: browser.artifacts,
     ...(store.checks ? { checksSnapshot: checksSnapshotMeta } : {}),

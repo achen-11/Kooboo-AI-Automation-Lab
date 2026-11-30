@@ -234,6 +234,14 @@ async function copyUrl(url: string) {
         </div>
         <div v-if="effectiveReport?.scores?.length" class="hero-scores">
           <span
+            v-if="typeof effectiveReport.overallScore === 'number'"
+            class="hero-score-pill overall"
+            :class="scoreTone(effectiveReport.overallScore, targetScore)"
+          >
+            <span>综合</span>
+            <strong>{{ effectiveReport.overallScore }}</strong>
+          </span>
+          <span
             v-for="score in effectiveReport.scores"
             :key="score.viewport"
             class="hero-score-pill"
@@ -440,19 +448,22 @@ async function copyUrl(url: string) {
 }
 .hero-scores {
   display: flex;
-  flex-wrap: nowrap;
-  gap: 7px;
+  flex-wrap: wrap;
+  gap: 6px;
   align-items: center;
 }
 .hero-score-pill {
   display: inline-flex;
   align-items: baseline;
   gap: 5px;
-  padding: 4px 9px;
+  padding: 4px 8px;
   border-radius: 6px;
   background: var(--field);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+.hero-score-pill.overall {
+  border: 1px solid #d4e3ff;
 }
 .hero-score-pill span {
   font-size: 10.5px;

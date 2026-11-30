@@ -102,10 +102,31 @@ async function loadTemplateWorkflow() {
 }
 
 const busy = ref(false), actionError = ref(''), followKind = ref<'generation' | 'evaluation'>('generation'), requirements = ref('');
-const optimizeDialog = ref<HTMLDialogElement>(), optimizeScore = ref(85), optimizeRounds = ref(3), optimizeCost = ref<number | string>('');
+const optimizeDialog = ref<HTMLDialogElement>(), optimizeScore = ref(85), optimizeRounds = ref(3), optimizeCost = ref<number | string>(''), optimizeAutoRegenerate = ref(false), optimizeMaxRegenerates = ref(1);
 const canEnableOptimization = computed(() => task.value?.kind === 'generation' && supportsAutomaticOptimization(task.value.scenario) && !task.value.optimization && task.value.status === 'completed' && evaluation.value?.status === 'completed' && canCreateRound.value);
-async function openOptimization() { more.value?.removeAttribute('open'); if (busy.value) return; busy.value = true; actionError.value = ''; try { const settings = await api<AutomationSettings>('/automation/settings'); optimizeScore.value = settings.optimization?.targetScore ?? 85; optimizeRounds.value = settings.optimization?.maxRounds ?? 3; optimizeCost.value = settings.optimization?.maxCostCny ?? ''; optimizeDialog.value?.showModal(); } catch (reason) { actionError.value = message(reason); } finally { busy.value = false; } }
-async function enableOptimization() { if (!task.value || busy.value) return; busy.value = true; actionError.value = ''; try { await api(`/automation/tasks/${task.value.id}/optimize`, { method: 'POST', body: JSON.stringify({ targetScore: optimizeScore.value, maxRounds: optimizeRounds.value, maxCostCny: optimizeCost.value === '' ? null : Number(optimizeCost.value) }) }); optimizeDialog.value?.close(); notify.success('已开启自动优化'); await load(); } catch (reason) { actionError.value = message(reason); } finally { busy.value = false; } }
+const canDeliverNow = computed(() => !disposition.value && Boolean(data.value?.canDeliver && data.value?.deliverTaskId));
+const evaluationNotPassed = computed(() => Boolean(report.value && report.value.quality !== 'passed'));
+const evaluationPassed = computed(() => Boolean(report.value && report.value.quality === 'passed'));
+const canEvaluateNow = computed(() => Boolean(canCreateRound.value && !canRecover.value && !report.value && task.value?.kind === 'generation' && task.value.status === 'completed' && task.value.siteUrl));
+const showNextStepBanner = computed(() => Boolean(task.value && !disposition.value && !optimizationActive.value && !canCancel.value && !canRecover.value && (canEnableOptimization.value || canDeliverNow.value || canForceDeliver.value || canArchiveComplete.value || canEvaluateNow.value || canContinue.value)));
+async function openOptimization() { more.value?.removeAttribute('open'); if (busy.value) return; busy.value = true; actionError.value = ''; try { const settings = await api<AutomationSettings>('/automation/settings'); optimizeScore.value = settings.optimization?.targetScore ?? 85; optimizeRounds.value = settings.optimization?.maxRounds ?? 3; optimizeCost.value = settings.optimization?.maxCostCny ?? ''; optimizeAutoRegenerate.value = Boolean(settings.optimization?.autoRegenerateOnReject); optimizeMaxRegenerates.value = settings.optimization?.maxRegenerates ?? 1; optimizeDialog.value?.showModal(); } catch (reason) { actionError.value = message(reason); } finally { busy.value = false; } }
+async function enableOptimization() { if (!task.value || busy.value) return; busy.value = true; actionError.value = ''; try { await api(`/automation/tasks/${task.value.id}/optimize`, { method: 'POST', body: JSON.stringify({ targetScore: optimizeScore.value, maxRounds: optimizeRounds.value, maxCostCny: optimizeCost.value === '' ? null : Number(optimizeCost.value), autoRegenerateOnReject: optimizeAutoRegenerate.value, maxRegenerates: optimizeAutoRegenerate.value ? Number(optimizeMaxRegenerates.value ?? 1) : 0 }) }); optimizeDialog.value?.close(); notify.success('已开启自动优化'); await load(); } catch (reason) { actionError.value = message(reason); } finally { busy.value = false; } }
+async function triggerDeliver() {
+  const targetId = data.value?.deliverTaskId;
+  if (!targetId || busy.value) return;
+  busy.value = true;
+  actionError.value = '';
+  try {
+    await api(`/automation/tasks/${targetId}/delivery`, { method: 'POST', body: JSON.stringify({}) });
+    notify.success('已排队跨环境交付');
+    await load();
+    selectTab('delivery');
+  } catch (reason) {
+    actionError.value = message(reason);
+  } finally {
+    busy.value = false;
+  }
+}
 const followDialog = ref<HTMLDialogElement>(), forceDeliverDialog = ref<HTMLDialogElement>(), more = ref<HTMLDetailsElement>();
 const canForceDeliver = computed(() => !disposition.value && Boolean(data.value?.canForceDeliver && data.value?.forceDeliverTaskId));
 function openForceDeliver() {
@@ -361,10 +382,14 @@ onUnmounted(() => {
         <TaskRecoveryActions v-if="!disposition || current?.stopped === false" :task="current" :busy="busy" :workflow-active="Boolean(workflowActive)" @action="action" />
         <button v-if="canForceDeliver && ['interrupted', 'failed', 'cancelled'].includes(current?.status || '')" type="button" class="button secondary" :disabled="busy" @click="openForceDeliver"><Send :size="16" />强制交付</button>
         <button v-if="canSupplementCurrent && Boolean(current?.attention) && taskRecoveryAction(current) !== 'answer-pending-input'" type="button" class="button secondary" :disabled="busy" @click="supplementDialog?.open()"><Upload :size="16" />补充资料 / AI 收集</button>
-        <button v-if="canContinue" class="button primary" :disabled="busy" @click="openContinuation"><LoaderCircle v-if="busy" class="spin" :size="16" /><Send v-else :size="16" />{{ task.scope === 'homepage' ? '补全全站' : '继续生成' }}</button>
+        <button v-if="evaluationNotPassed && canEnableOptimization" type="button" class="button primary" :disabled="busy" @click="openOptimization"><Play :size="16" />自动优化到目标</button>
+        <button v-else-if="canDeliverNow" type="button" class="button primary" :disabled="busy" @click="triggerDeliver"><LoaderCircle v-if="busy" class="spin" :size="16" /><Send v-else :size="16" />跨环境交付</button>
+        <button v-else-if="canEvaluateNow" type="button" class="button primary" :disabled="busy" @click="followup('evaluation')"><FileText :size="16" />发起评测</button>
+        <button v-else-if="canContinue" class="button primary" :disabled="busy" @click="openContinuation"><LoaderCircle v-if="busy" class="spin" :size="16" /><Send v-else :size="16" />{{ task.scope === 'homepage' ? '补全全站' : '继续生成' }}</button>
+        <button v-if="canContinue && ((evaluationNotPassed && canEnableOptimization) || canDeliverNow || canEvaluateNow)" class="button secondary" :disabled="busy" @click="openContinuation">{{ task.scope === 'homepage' ? '补全全站' : '继续生成' }}</button>
         <button v-if="optimizationActive" class="button secondary" :disabled="busy||current?.status==='cancelling'" @click="action('optimization/stop',task.id)"><Ban :size="16" />停止优化</button>
         <button v-else-if="canCancel" class="button secondary" :disabled="busy || current?.status === 'cancelling'" @click="action('cancel')"><Ban :size="16" />{{ current?.status === 'cancelling' ? '正在停止' : '取消任务' }}</button>
-        <details ref="more" class="task-more"><summary class="button secondary"><MoreHorizontal :size="17" /><span>更多</span></summary><div class="task-action-menu"><a v-if="deliveredUrl && sourceUrl && sourceUrl !== deliveredUrl" :href="sourceUrl" target="_blank" rel="noopener noreferrer" @click="more?.removeAttribute('open')"><ExternalLink :size="15" />打开源站</a><button v-if="(report || templateWorkflow?.evaluation) && tab !== 'report'" @click="openTemplateReport"><FileText :size="15" />查看评测详情</button><button v-if="canForceDeliver" @click="openForceDeliver"><Send :size="15" />强制交付</button><template v-if="canCreateRound"><button v-if="canEnableOptimization" @click="openOptimization"><Play :size="15" />自动优化到目标</button><button v-if="!canContinue" @click="followup('generation')"><Send :size="15" />提交生成跟进</button><button :disabled="!task.siteUrl" @click="followup('evaluation')"><FileText :size="15" />{{ report || templateWorkflow?.evaluation ? '重新评测' : '发起评测' }}</button></template><button v-if="canArchiveComplete" @click="openDisposition('completed')"><Check :size="15" />标记为已完成</button><button v-if="canArchiveDiscard" @click="openDisposition('discarded')"><Trash2 :size="15" />舍弃此任务</button><button v-if="disposition" @click="openDisposition('active')"><RotateCcw :size="15" />移回在列</button><button v-if="task.generatedSiteId && !disposition" @click="openDomain"><Link :size="15" />换绑域名</button><button @click="openDiagnostic"><Download :size="15" />导出排障包</button></div></details>
+        <details ref="more" class="task-more"><summary class="button secondary"><MoreHorizontal :size="17" /><span>更多</span></summary><div class="task-action-menu"><a v-if="deliveredUrl && sourceUrl && sourceUrl !== deliveredUrl" :href="sourceUrl" target="_blank" rel="noopener noreferrer" @click="more?.removeAttribute('open')"><ExternalLink :size="15" />打开源站</a><button v-if="(report || templateWorkflow?.evaluation) && tab !== 'report'" @click="openTemplateReport"><FileText :size="15" />查看评测详情</button><button v-if="canForceDeliver" @click="openForceDeliver"><Send :size="15" />强制交付</button><template v-if="canCreateRound"><button v-if="canEnableOptimization" @click="openOptimization"><Play :size="15" />自动优化到目标</button><button @click="followup('generation')"><Send :size="15" />手动跟进修改</button><button :disabled="!task.siteUrl" @click="followup('evaluation')"><FileText :size="15" />{{ report || templateWorkflow?.evaluation ? '重新评测' : '发起评测' }}</button></template><button v-if="canArchiveComplete" @click="openDisposition('completed')"><Check :size="15" />标记为已完成</button><button v-if="canArchiveDiscard" @click="openDisposition('discarded')"><Trash2 :size="15" />舍弃此任务</button><button v-if="disposition" @click="openDisposition('active')"><RotateCcw :size="15" />移回在列</button><button v-if="task.generatedSiteId && !disposition" @click="openDomain"><Link :size="15" />换绑域名</button><button @click="openDiagnostic"><Download :size="15" />导出排障包</button></div></details>
       </div>
     </header>
     <DispositionDialog ref="dispositionDialog" @saved="onDispositionSaved" />
@@ -424,6 +449,49 @@ onUnmounted(() => {
           @open-report="openOverviewReport"
           @open-baseline="openBaseline"
         />
+        <section v-if="showNextStepBanner" class="panel next-step-banner" :class="{ warning: evaluationNotPassed }" aria-label="下一步建议操作">
+          <div class="next-step-copy">
+            <strong>下一步操作</strong>
+            <p class="text-muted">
+              <template v-if="evaluationNotPassed">
+                独立评测未达标<template v-if="typeof report?.overallScore === 'number'">（综合 {{ report.overallScore }} 分<template v-if="report?.recommendedAction"> · 建议 {{ report.recommendedAction }}</template>）</template>，可按评测结论继续优化或直接交付
+              </template>
+              <template v-else-if="evaluationPassed">
+                独立评测已达标，可直接交付给客户或继续扩展全站
+              </template>
+              <template v-else-if="canEvaluateNow">
+                站点已生成完成，建议先发起独立评测，或直接交付
+              </template>
+              <template v-else>
+                当前阶段已结束，请选择下一步操作
+              </template>
+            </p>
+          </div>
+          <div class="next-step-actions">
+            <template v-if="evaluationNotPassed">
+              <button v-if="canEnableOptimization" type="button" class="button primary" :disabled="busy" @click="openOptimization"><Play :size="15" />自动优化到目标</button>
+              <button v-if="canDeliverNow" type="button" class="button secondary" :disabled="busy" @click="triggerDeliver"><Send :size="15" />跨环境交付</button>
+              <button v-else-if="canForceDeliver" type="button" class="button secondary" :disabled="busy" @click="openForceDeliver"><Send :size="15" />强制交付</button>
+              <button v-else-if="canArchiveComplete" type="button" class="button secondary" :disabled="busy" @click="openDisposition('completed')"><Check :size="15" />直接交付（标记完成）</button>
+              <button v-if="canContinue && task.scope === 'homepage'" type="button" class="button secondary" :disabled="busy" @click="openContinuation">补全全站</button>
+              <button v-if="report || templateWorkflow?.evaluation" type="button" class="text-action" @click="openOverviewReport">查看评测详情</button>
+            </template>
+            <template v-else-if="evaluationPassed">
+              <button v-if="canDeliverNow" type="button" class="button primary" :disabled="busy" @click="triggerDeliver"><Send :size="15" />跨环境交付</button>
+              <button v-else-if="canArchiveComplete" type="button" class="button primary" :disabled="busy" @click="openDisposition('completed')"><Check :size="15" />确认交付（标记完成）</button>
+              <button v-if="canContinue && task.scope === 'homepage'" type="button" class="button secondary" :disabled="busy" @click="openContinuation">补全全站</button>
+              <button v-if="canCreateRound && task.siteUrl" type="button" class="button secondary" :disabled="busy" @click="followup('evaluation')"><FileText :size="15" />重新评测</button>
+              <button v-if="report || templateWorkflow?.evaluation" type="button" class="text-action" @click="openOverviewReport">查看评测详情</button>
+            </template>
+            <template v-else>
+              <button v-if="canEvaluateNow" type="button" class="button primary" :disabled="busy" @click="followup('evaluation')"><FileText :size="15" />发起评测</button>
+              <button v-if="canDeliverNow" type="button" class="button secondary" :disabled="busy" @click="triggerDeliver"><Send :size="15" />跨环境交付</button>
+              <button v-else-if="canForceDeliver" type="button" class="button secondary" :disabled="busy" @click="openForceDeliver"><Send :size="15" />强制交付</button>
+              <button v-else-if="canArchiveComplete" type="button" class="button secondary" :disabled="busy" @click="openDisposition('completed')"><Check :size="15" />确认交付（标记完成）</button>
+              <button v-if="canContinue" type="button" class="button secondary" :disabled="busy" @click="openContinuation">{{ task.scope === 'homepage' ? '补全全站' : '继续生成' }}</button>
+            </template>
+          </div>
+        </section>
         <TaskWorkflowGraph
           v-if="!workflowFallback"
           :task-id="task.id"
@@ -563,7 +631,7 @@ onUnmounted(() => {
       <TaskDeliverySection v-else-if="tab === 'delivery' && data?.deliveryEnabled" :task-id="task.id" :revision="revision" @changed="load" />
       <section v-else class="panel empty-state"><h2>此任务未启用交付</h2><button class="text-action" @click="selectTab('overview')">返回概览</button></section>
     </div>
-    <dialog ref="optimizeDialog" class="modal"><form @submit.prevent="enableOptimization"><div class="modal-head"><h2>开启自动优化</h2><button type="button" class="icon-button" :disabled="busy" aria-label="关闭" @click="optimizeDialog?.close()"><X :size="20" /></button></div><p class="text-muted">沿用当前站点、输入和规则；依据独立报告继续修复并复评。</p><div class="form-grid"><label class="field"><span>双端目标分数</span><input v-model.number="optimizeScore" class="input" type="number" min="1" max="100" required /></label><label class="field"><span>最多修复轮数</span><input v-model.number="optimizeRounds" class="input" type="number" min="1" max="10" required /></label><label class="field"><span>费用上限（元，可选）</span><input v-model.number="optimizeCost" class="input" type="number" min="0.0001" step="any" placeholder="不设置" /></label></div><p v-if="actionError" class="alert error">{{actionError}}</p><div class="modal-actions"><button type="button" class="button secondary" :disabled="busy" @click="optimizeDialog?.close()">取消</button><button class="button primary" :disabled="busy"><LoaderCircle v-if="busy" class="spin" :size="16" /><Play v-else :size="16" />开启优化</button></div></form></dialog>
+    <dialog ref="optimizeDialog" class="modal"><form @submit.prevent="enableOptimization"><div class="modal-head"><h2>开启自动优化</h2><button type="button" class="icon-button" :disabled="busy" aria-label="关闭" @click="optimizeDialog?.close()"><X :size="20" /></button></div><p class="text-muted">沿用当前站点、输入和规则；依据独立报告继续修复并复评。</p><div class="form-grid"><label class="field"><span>双端目标分数</span><input v-model.number="optimizeScore" class="input" type="number" min="1" max="100" required /></label><label class="field"><span>最多修复轮数</span><input v-model.number="optimizeRounds" class="input" type="number" min="1" max="10" required /></label><label class="field"><span>费用上限（元，可选）</span><input v-model.number="optimizeCost" class="input" type="number" min="0.0001" step="any" placeholder="不设置" /></label></div><div class="opt-policy-card"><label class="check-label"><input v-model="optimizeAutoRegenerate" type="checkbox" :disabled="busy" />严重不合格 / 建议重建（REGENERATE）时允许自动推翻重建新站点</label><p class="text-muted small-text">仅当评测建议 <code>REGENERATE</code> 或存在无法局部修补的结构性缺陷时从零新建干净站点，并保留原站与历史报告作对比。</p><label v-if="optimizeAutoRegenerate" class="field opt-regen-field"><span>最多自动重建次数（0–3）</span><input v-model.number="optimizeMaxRegenerates" class="input" type="number" min="0" max="3" :disabled="busy" /></label></div><p v-if="actionError" class="alert error">{{actionError}}</p><div class="modal-actions"><button type="button" class="button secondary" :disabled="busy" @click="optimizeDialog?.close()">取消</button><button class="button primary" :disabled="busy"><LoaderCircle v-if="busy" class="spin" :size="16" /><Play v-else :size="16" />开启优化</button></div></form></dialog>
     <dialog ref="followDialog" class="modal"><form @submit.prevent="submit"><div class="modal-head"><h2>{{ followKind === 'evaluation' ? '发起新一轮评测' : '提交生成跟进' }}</h2><button type="button" class="icon-button" aria-label="关闭" :disabled="busy" @click="followDialog?.close()"><X :size="20" /></button></div><p class="text-muted">在当前生成站创建新一轮任务，保留原任务及报告。</p><label class="field"><span>{{ followKind === 'evaluation' ? '评测要求' : '跟进消息' }}</span><textarea v-model="requirements" class="input" rows="6" required /></label><p v-if="actionError" class="alert error">{{ actionError }}</p><div class="modal-actions"><button type="button" class="button secondary" :disabled="busy" @click="followDialog?.close()">取消</button><button class="button primary" :disabled="busy"><LoaderCircle v-if="busy" class="spin" :size="16" /><Send v-else :size="16" />加入队列</button></div></form></dialog>
     <dialog ref="forceDeliverDialog" class="modal" @cancel="!busy || $event.preventDefault()"><form @submit.prevent="confirmForceDeliver"><div class="modal-head"><h2>确认强制跨环境交付</h2><button type="button" class="icon-button" aria-label="关闭" :disabled="busy" @click="forceDeliverDialog?.close()"><X :size="20" /></button></div><p class="text-muted">当前任务尚未正常完成或未通过评测门禁，但生成站已有可访问地址。请确认已打开源站完成人工初步验收；强制交付会跳过完成态与评测门禁校验，直接将当前源站迁移到目标环境（源站保留不变）。</p><p v-if="actionError" class="alert error">{{ actionError }}</p><div class="modal-actions"><button type="button" class="button secondary" :disabled="busy" @click="forceDeliverDialog?.close()">取消</button><button class="button primary" :disabled="busy"><LoaderCircle v-if="busy" class="spin" :size="16" /><Send v-else :size="16" />确认强制交付</button></div></form></dialog>
   </template>
@@ -589,4 +657,15 @@ onUnmounted(() => {
 .task-tab-dev:not(.selected){color:#7a869b}
 .dev-subnav{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:18px}
 .report-mode-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:18px}
+.next-step-banner{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:14px 18px;padding:16px 20px;margin-bottom:18px;border:1px solid #dce6f7;background:linear-gradient(180deg,#f8fbff 0%,#ffffff 100%)}
+.next-step-banner.warning{border-color:#f3dcc2;background:linear-gradient(180deg,#fffaf3 0%,#ffffff 100%)}
+.next-step-copy{min-width:220px;flex:1}
+.next-step-copy strong{display:block;font-size:14.5px;color:var(--ink)}
+.next-step-copy p{margin:4px 0 0;font-size:13px;line-height:1.5}
+.next-step-actions{display:flex;align-items:center;flex-wrap:wrap;gap:10px}
+.opt-policy-card{border:1px solid #e4eaf3;border-radius:10px;padding:14px 16px;background:#fafbfe;margin:12px 0;display:flex;flex-direction:column;gap:8px}
+.opt-policy-card .check-label{font-weight:600}
+.opt-policy-card p{margin:0;line-height:1.5}
+.opt-regen-field{max-width:260px}
+.opt-regen-field .input{background:#fff;border:1px solid #d7dfec}
 </style>

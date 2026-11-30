@@ -110,7 +110,7 @@ async function reloadDraft(): Promise<void> {
       <section class="panel settings-panel">
         <div class="section-heading"><h2>版本信息</h2><span class="badge muted">{{ dirty ? '有未保存修改' : '草稿' }}</span></div>
         <div class="form-grid">
-          <label class="field"><span>版本号</span><input v-model="editor.rule.version" class="input" pattern="[a-z][a-z0-9-]{0,79}" maxlength="80" required /><p>使用小写字母、数字和连字符；已发布版本不可覆盖</p></label>
+          <label class="field"><span>版本号</span><input v-model="editor.rule.version" class="input" pattern="[a-z][a-z0-9\-]{0,79}" maxlength="80" required /><p>使用小写字母、数字和连字符；已发布版本不可覆盖</p></label>
           <label class="field"><span>规则名称</span><input v-model="editor.rule.name" class="input" maxlength="200" required /></label>
         </div>
       </section>

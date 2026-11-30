@@ -5,7 +5,7 @@ import { resolve } from 'node:path';
 import { z } from 'zod';
 import type { Thread, ThreadOptions } from '@openai/codex-sdk';
 import type { AutomationTask, FollowupAction } from '../../shared/automation.js';
-import { optimizationScenarioGuidance } from '../../shared/automation.js';
+import { optimizationScenarioGuidance, resolveEvaluationModel } from '../../shared/automation.js';
 import type { AutomationStore } from './store.js';
 import type { Vault } from '../lib/vault.js';
 import { usageCapture } from './usage-proxy.js';
@@ -29,7 +29,7 @@ import {
 } from './bounded-optimization-planner.js';
 
 const humanNoticeSchema=z.object({headline:z.string().trim().min(1).max(160),category:z.enum(['source-access','target-auth','template-source','ai-model','environment','site-collision','need-human-input','runtime']),explanation:z.string().trim().min(1).max(800),userActions:z.array(z.string().trim().min(1).max(300)).min(1).max(6)}).strict();
-export const followupActionSchema=z.object({action:z.enum(['retry','continue','answer','evaluate','wait','interrupt','repair','collect']),reason:z.string().trim().min(1).max(6000),evidence:z.array(z.string()).min(1).max(30),message:z.string().trim().min(1).max(30000).optional(),imageEvidence:z.array(z.string()).min(1).max(20).optional(),collectionObjective:recollectionObjectiveSchema.optional(),progress:z.object({improved:z.boolean(),reason:z.string().min(1).max(6000),resolved:z.array(z.string()).max(100),remaining:z.array(z.string()).max(100),unverified:z.array(z.string()).max(100),introduced:z.array(z.string()).max(100)}).strict().optional(),answer:z.record(z.string(),z.unknown()).optional(),callId:z.string().max(100).optional(),waitSeconds:z.number().int().min(5).max(300).optional(),nextSteps:z.array(z.string().trim().min(1).max(2000)).min(1).max(10).optional(),userSummary:humanNoticeSchema.optional()}).strict();
+export const followupActionSchema=z.object({action:z.enum(['retry','continue','answer','evaluate','wait','interrupt','repair','collect','regenerate']),reason:z.string().trim().min(1).max(6000),evidence:z.array(z.string()).min(1).max(30),message:z.string().trim().min(1).max(30000).optional(),imageEvidence:z.array(z.string()).min(1).max(20).optional(),collectionObjective:recollectionObjectiveSchema.optional(),progress:z.object({improved:z.boolean(),reason:z.string().min(1).max(6000),resolved:z.array(z.string()).max(100),remaining:z.array(z.string()).max(100),unverified:z.array(z.string()).max(100),introduced:z.array(z.string()).max(100)}).strict().optional(),answer:z.record(z.string(),z.unknown()).optional(),callId:z.string().max(100).optional(),waitSeconds:z.number().int().min(5).max(300).optional(),nextSteps:z.array(z.string().trim().min(1).max(2000)).min(1).max(10).optional(),userSummary:humanNoticeSchema.optional()}).strict();
 const toolInput=z.object({tool:z.enum(['get_task','get_conversation','get_site','probe_site','inspect_execution','get_report','act']),decision:followupActionSchema.optional()}).strict();
 export interface RecoveryInspection { conversation?:Awaited<ReturnType<typeof readConversation>>; siteReady?:boolean; execution?:GenerationObservation; optimizationImages?:string[]; reportObservations?:NonNullable<AutomationTask['followup']>['reportObservations'] }
 
@@ -134,11 +134,17 @@ export function validateFollowupAction(raw:unknown,task:AutomationTask,inspectio
   const action=followupActionSchema.parse(raw);
   if(action.evidence.some(id=>!observations.has(id)))throw new Error('行动引用了不存在的工具观察，请先查证');
   if(task.optimization?.state==='planning'){
-    if(!['repair','collect','interrupt'].includes(action.action))throw new Error('质量分析只允许 repair、collect 或 interrupt');
+    if(!['repair','collect','regenerate','interrupt'].includes(action.action))throw new Error('质量分析只允许 repair、collect、regenerate 或 interrupt');
     if(!task.followup?.executionStopped)throw new Error('修复规划前必须确认原执行已停止');
     if(action.action==='repair'&&(!action.message||!action.progress||!action.imageEvidence?.length||action.imageEvidence.some(name=>!inspection.optimizationImages?.includes(name))))throw new Error('修复必须引用本轮实际输入模型的图片并提供具体消息和改善分析');
+    if(action.action==='regenerate'){
+      const maxRegen=task.optimization.policy.maxRegenerates??1;
+      if(task.optimization.policy.autoRegenerateOnReject!==true||(task.optimization.regenerateCount||0)>=maxRegen)throw new Error('当前策略未启用自动推翻重建或已达最大重建次数上限');
+      if(!action.message?.trim())throw new Error('推翻重建必须给出明确的重建方向与避坑指令');
+      if(action.imageEvidence?.some(name=>!inspection.optimizationImages?.includes(name)))throw new Error('推翻重建引用的图片必须来自本轮实际输入模型的截图');
+    }
     if(action.action==='collect')validateRecollectionAction(task,action,inspection.reportObservations||{});
-  }else if(['repair','collect'].includes(action.action))throw new Error('普通恢复不得自动改站提分或回采来源');
+  }else if(['repair','collect','regenerate'].includes(action.action))throw new Error('普通恢复不得自动改站提分、重建或回采来源');
   if(action.action==='interrupt'&&!action.nextSteps?.length)throw new Error('中断必须给出下一步做法');
   if(action.action==='interrupt'&&isBrowserVerificationConfirmAskUserInput(inspection.execution?.pending)){
     throw new Error('当前待输入调用仅为收尾阶段的浏览器/页面视觉验收确认（ask_user_input kind=confirm），不属于缺料或参考站阻断；请核实页面后直接调用 answer（confirmed=false, kind="confirm", value=false）通知 Kooboo 跳过浏览器视觉验收并汇总结束本轮，不要中断。');
@@ -362,9 +368,10 @@ export async function executeFollowup(task:AutomationTask,store:AutomationStore,
   writeFileSync(resolve(work,'task.json'),JSON.stringify(store.sanitize({task:followupTaskContext(task),input:store.version(task.versionId)}),null,2),{mode:0o600});
   writeFileSync(resolve(work,'tools-schema.json'),JSON.stringify(z.toJSONSchema(toolInput),null,2),{mode:0o600});
   const codex=createClient(vault,directory,{FOLLOWUP_TOOLS_URL:`http://127.0.0.1:${address.port}/tools`,FOLLOWUP_TOOLS_TOKEN:token,...usage.env},task.model||undefined);
+  const resolvedModel=resolveEvaluationModel(vault.automation(),vault.get().model.endpoint,task.model);
   // The SDK's networkAccessEnabled config applies to workspace-write only.
   // Host-owned observations and action validation remain the source of truth.
-  const options={model:task.model?.name||vault.automation().evaluationModel,workingDirectory:work,skipGitRepoCheck:true,sandboxMode:'workspace-write' as const,networkAccessEnabled:true,approvalPolicy:'never' as const,webSearchMode:'disabled' as const};
+  const options={model:resolvedModel.name,workingDirectory:work,skipGitRepoCheck:true,sandboxMode:'workspace-write' as const,networkAccessEnabled:true,approvalPolicy:'never' as const,webSearchMode:'disabled' as const};
   const thread=task.followup.threadId?codex.resumeThread(task.followup.threadId,options):codex.startThread(options);
     const activeWindow=task.followup.window||task.autonomy?.window;
     const windowAttempts=task.followup.attempts-(activeWindow?.attemptsBase||0);

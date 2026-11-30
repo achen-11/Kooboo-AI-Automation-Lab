@@ -1,6 +1,6 @@
 {
   "name": "kooboo-ai-automation-lab",
-  "version": "0.9.16",
+  "version": "0.9.17",
   "private": true,
   "type": "module",
   "engines": {
@@ -16,6 +16,8 @@
     "release:package": "python3 scripts/package-platform.py --update",
     "release:publish": "node scripts/publish-release.mjs",
     "install:browser": "playwright install chromium",
+    "install:agy": "node scripts/install-agy.mjs",
+    "check:agy": "node scripts/install-agy.mjs --check",
     "install:collection": "node scripts/install-collection.mjs",
     "check:collection": "node scripts/install-collection.mjs --check",
     "migrate:kooboo": "tsx scripts/migrate-kooboo.ts",

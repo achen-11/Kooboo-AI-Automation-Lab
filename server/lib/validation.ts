@@ -99,6 +99,12 @@ export const settingsSchema = z
       apiKey: z.string().max(10000).optional(),
       clearKey: z.boolean().optional(),
     }),
+    agyAuth: z
+      .object({
+        geminiApiKey: z.string().max(10000).optional(),
+        clearGeminiApiKey: z.boolean().optional(),
+      })
+      .optional(),
     execution: z.object({ timeoutSeconds: z.number().int().min(30).max(1800).default(300), captureAttempts: z.number().int().min(1).max(3).default(2) }).default({ timeoutSeconds: 300, captureAttempts: 2 }),
     environments: z
       .array(

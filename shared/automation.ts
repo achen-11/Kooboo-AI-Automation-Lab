@@ -94,18 +94,31 @@ export interface AutomationRule { id: string; name: string; kind: 'site' | 'app'
 export interface Assessment { criterionId: string; viewport: 'desktop' | 'mobile' | 'business'; score: number | null; reason: string; evidence: string[]; passed: boolean | null }
 export interface EvaluationRecheck { id:string; status:'resolved'|'remaining'|'unverified'; reason:string; evidence:string[] }
 export interface AutomationReport {
-  migrationCheck?: import('./migration.js').MigrationCheckRun; completeness?: import('./completeness.js').CompletenessReport; summary: string; assessments: Assessment[]; issues: { severity: 'critical' | 'major' | 'minor'; title: string; detail: string; evidence: string[] }[]; coverage: { verified: string[]; unverified: string[]; outOfScope: string[] }; scores: { viewport: string; value: number | null }[]; quality: 'passed' | 'failed' | 'unverified'; artifacts: MaterialFile[]
+  migrationCheck?: import('./migration.js').MigrationCheckRun; completeness?: import('./completeness.js').CompletenessReport; summary: string; assessments: Assessment[]; issues: { severity: 'critical' | 'major' | 'minor'; title: string; detail: string; evidence: string[]; section?: string; fixInstruction?: string }[]; coverage: { verified: string[]; unverified: string[]; outOfScope: string[] }; scores: { viewport: string; value: number | null }[]; overallScore?: number | null; quality: 'passed' | 'failed' | 'unverified'; artifacts: MaterialFile[]
   rechecks?:EvaluationRecheck[];
   checksSnapshot?: import('./checker-checks.js').ChecksSnapshotMeta;
   review?: { mode:'targeted'|'incremental'; scopeComplete?:boolean; baselineTaskId:string; baselineRevision:string; inheritedAssessments:string[]; inheritedRequirements:string[]; inheritedPagePaths?:{id:string;paths:string[]}[]; deferredAssessments?:string[]; deferredRequirements?:string[]; deferredPagePaths?:{id:string;paths:string[]}[]; reviewedAssessments:string[]; reviewedRequirements:string[]; targets:{id:string;title:string;kind:'issue'|'coverage'}[] };
 }
+export function computeOverallScore(assessments: readonly Assessment[], criteria: readonly Criterion[]): number | null {
+  if (!criteria.length || !assessments.length) return null;
+  let weightedSum = 0;
+  let totalWeight = 0;
+  for (const criterion of criteria) {
+    const matching = assessments.filter(a => a.criterionId === criterion.id);
+    if (!matching.length || matching.some(a => a.score === null)) return null;
+    const avg = matching.reduce((sum, a) => sum + a.score!, 0) / matching.length;
+    weightedSum += avg * criterion.weight;
+    totalWeight += criterion.weight;
+  }
+  return totalWeight > 0 ? Math.round((weightedSum / totalWeight) * 10) / 10 : null;
+}
 export type AutomationStage = 'prepare' | 'generation' | 'handoff' | 'evaluation' | 'delivery' | 'optimization';
-export interface OptimizationPolicy { targetScore: number; maxRounds: number; maxCostCny: number | null; sop: string }
+export interface OptimizationPolicy { targetScore: number; maxRounds: number; maxCostCny: number | null; sop: string; autoRegenerateOnReject?: boolean; maxRegenerates?: number }
 export interface OptimizationProgress { improved: boolean; reason: string; resolved: string[]; remaining: string[]; unverified: string[]; introduced: string[] }
-export interface OptimizationRound { number: number; revision: string; generationTaskId: string; evaluationTaskId?: string; previousEvaluationTaskIds?: string[]; sourceReportId?: string; brief?: string; images?: string[]; progress?: OptimizationProgress; startedAt: number }
-export interface OptimizationRun { planningStarted?: boolean; policy: OptimizationPolicy; state: 'waiting-evaluation' | 'planning' | 'repairing' | 'completed' | 'stopped'; rounds: OptimizationRound[]; activeTaskId: string; currentRevision: string; reportId: string | null; noImprovement: number; reason: string; nextSteps: string[]; stoppedAt?: number; recoveryPolicy: FollowupSettings; threshold: number }
+export interface OptimizationRound { number: number; mode?: 'initial' | 'repair' | 'regenerate'; revision: string; generationTaskId: string; evaluationTaskId?: string; previousEvaluationTaskIds?: string[]; sourceReportId?: string; brief?: string; images?: string[]; progress?: OptimizationProgress; startedAt: number }
+export interface OptimizationRun { planningStarted?: boolean; regenerateCount?: number; policy: OptimizationPolicy; state: 'waiting-evaluation' | 'planning' | 'repairing' | 'completed' | 'stopped'; rounds: OptimizationRound[]; activeTaskId: string; currentRevision: string; reportId: string | null; noImprovement: number; reason: string; nextSteps: string[]; stoppedAt?: number; recoveryPolicy: FollowupSettings; threshold: number }
 export const optimizationStateNames = { 'waiting-evaluation': '等待复评', planning: '分析修复方案', repairing: '修复中', completed: '目标已达成', stopped: '优化已停止' };
-export const defaultOptimizationPolicy: OptimizationPolicy = { targetScore: 85, maxRounds: 3, maxCostCny: null, sop: `你负责根据独立报告及真实截图决定是否继续优化站点。
+export const defaultOptimizationPolicy: OptimizationPolicy = { targetScore: 85, maxRounds: 3, maxCostCny: null, autoRegenerateOnReject: false, maxRegenerates: 1, sop: `你负责根据独立报告及真实截图决定是否继续优化站点。
 实际查看所提供的目标站和参考站截图，按问题位置、视口、参考设计意图、预期改善和保留约束整理一组可执行修复。优先重大缺陷及 Hero / 结构差距，不笼统重做全站，不承诺某个修改能加固定分数。
 当已无 Critical/Major 缺陷且与目标分差较小（例如差 < 3 分）时，仅针对最高收益的 3–5 项 Minor 缺陷做精准小改，并在修复委托中明示“严禁改动已达标的高分区段（如首屏/稳定网格）”；严禁在页面文案、页脚、询盘表单或提示中暴露“依据客户提供的《...》资料整理”“电话与邮箱以商务确认为准”等内部制作口径文字。
 比较本轮与上轮问题及双端证据，记录已解决、仍存在、未验证和新增问题。improved 表示有实际问题解决或设计改善，不单凭分数的一两分波动；明显退化又无可信修复方案时 interrupt。
@@ -113,7 +126,7 @@ export const defaultOptimizationPolicy: OptimizationPolicy = { targetScore: 85, 
 通过工具 repair 委托修复，或 interrupt 说明停止理由和下一步；不得直接改站。` };
 export interface FollowupSettings { enabled: boolean; concurrency: number; maxAttempts: number; maxMinutes: number; maxTokens: number; maxRequests?: number; sop: string }
 export interface CollectionReportObservation { reportId:string; sourceGaps:string[] }
-export interface FollowupAction { /** Host-owned identity of the failed execution authorizing a fresh delivery. */ retryOf?: { deliveryId: string; runId: string }; action: 'retry' | 'continue' | 'answer' | 'evaluate' | 'wait' | 'interrupt' | 'repair' | 'collect'; reason: string; evidence: string[]; message?: string; imageEvidence?: string[]; progress?: OptimizationProgress; collectionObjective?:import('./collection.js').CollectionObjective; answer?: Record<string, unknown>; callId?: string; waitSeconds?: number; nextSteps?: string[]; userSummary?: import('./human-diagnostics.js').HumanNotice }
+export interface FollowupAction { /** Host-owned identity of the failed execution authorizing a fresh delivery. */ retryOf?: { deliveryId: string; runId: string }; action: 'retry' | 'continue' | 'answer' | 'evaluate' | 'wait' | 'interrupt' | 'repair' | 'regenerate' | 'collect'; reason: string; evidence: string[]; message?: string; imageEvidence?: string[]; progress?: OptimizationProgress; collectionObjective?:import('./collection.js').CollectionObjective; answer?: Record<string, unknown>; callId?: string; waitSeconds?: number; nextSteps?: string[]; userSummary?: import('./human-diagnostics.js').HumanNotice }
 export interface TaskInterruption { stage: AutomationStage; reason: string; evidence: string[]; attempted: string[]; nextSteps: string[]; resumeFrom: string; time: number; userSummary?: import('./human-diagnostics.js').HumanNotice }
 export interface CloneEnvironmentFallbackRecord {
   fromEnvironmentId: string;
@@ -159,8 +172,46 @@ export interface FollowupWindow { index: number; startedAt: number; attemptsBase
 export interface FollowupManualResume { at: number; afterInterrupt: boolean; previousInterruptReason?: string; previousRunId?: string; previousDeliveryId?: string }
 export interface FollowupRun { reportObservations?:Record<string,CollectionReportObservation>; budgetId?: string; runId?: string; window?: FollowupWindow; budgetStartedAt?: number; elapsedMs?: number; activeStartedAt?: number; activeHeartbeatAt?: number; activeElapsedMs?:number; state: 'queued' | 'running' | 'waiting' | 'resolved' | 'interrupted'; attempts: number; transportFailures?: number; consecutiveTransportFailures?: number; manualResume?: FollowupManualResume; startedAt: number; nextAt: number; tokens: number; threadId: string; imageThread?: { threadId: string; names: string[] }; policy: FollowupSettings; executionStopped: boolean; lastAction?: FollowupAction; observations: string[] }
 export interface AutomationNotice { id: string; taskId: string; title: string; message: string; createdAt: number; readAt: number | null }
-export interface AutomationTask { migrationPendingReport?: { report: AutomationReport; inputVersionId: string; siteRevision: string; manifestId: string; ruleHash: string }; completenessPolicy?:CompletenessSettings; requirementsId?: string; requirementsEnabled?: boolean; autoEvaluate?: boolean; autoDelivery?: boolean; optimization?: OptimizationRun; optimizationRootId?: string; optimizationRound?: number; siteRevision?: string; repairEvidence?: { reportId: string; files: string[] }; usage?: import('./billing.js').UsageSummary; delivery?: DeliveryRun; id: string; stage?: AutomationStage; generation?: GenerationCheckpoint; followup?: FollowupRun; interruption?: TaskInterruption; artifacts?: MaterialFile[]; evaluationTaskId?: string; kind: 'generation' | 'evaluation'; resourceId: string; versionId: string; resourceName: string; scenario: Scenario; scope: Scope; environmentId: string; generatedSiteId: string | null; parentId: string | null; message: string; status: TaskStatus; stopped: boolean; createdAt: number; updatedAt: number; error: string; context: string; threadId: string; rule: AutomationRule | null; report: AutomationReport | null; siteUrl: string; model: { name: string; endpoint: string } | null }
-export interface AutomationSettings { showExecutionBrowser?: boolean; completeness?:CompletenessSettings; optimization?: OptimizationPolicy; followup: FollowupSettings; enabled: boolean; autoEvaluate: boolean; generationConcurrency: number; evaluationConcurrency: number; timeoutMinutes: number; evaluationModel: string; evaluationEndpoint: string; prompts: Record<Scenario, string> }
+export type EvaluationBackend = 'codex' | 'agy';
+export type AgyAuthMode = 'oauth' | 'gemini-api-key';
+export type AgyEffort = '' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+export interface AgySettings {
+  authMode: AgyAuthMode;
+  model: string;
+  effort?: AgyEffort;
+  baseUrl?: string;
+  binaryPath?: string;
+}
+export const defaultAgySettings: AgySettings = {
+  authMode: 'oauth',
+  model: 'gemini-3.8-flash-medium',
+  effort: '',
+  baseUrl: '',
+  binaryPath: '',
+};
+export interface AutomationTask { migrationPendingReport?: { report: AutomationReport; inputVersionId: string; siteRevision: string; manifestId: string; ruleHash: string }; completenessPolicy?:CompletenessSettings; requirementsId?: string; requirementsEnabled?: boolean; autoEvaluate?: boolean; autoDelivery?: boolean; optimization?: OptimizationRun; optimizationRootId?: string; optimizationRound?: number; siteRevision?: string; repairEvidence?: { reportId: string; files: string[] }; usage?: import('./billing.js').UsageSummary; delivery?: DeliveryRun; id: string; stage?: AutomationStage; generation?: GenerationCheckpoint; followup?: FollowupRun; interruption?: TaskInterruption; artifacts?: MaterialFile[]; evaluationTaskId?: string; kind: 'generation' | 'evaluation'; resourceId: string; versionId: string; resourceName: string; scenario: Scenario; scope: Scope; environmentId: string; generatedSiteId: string | null; parentId: string | null; message: string; status: TaskStatus; stopped: boolean; createdAt: number; updatedAt: number; error: string; context: string; threadId: string; rule: AutomationRule | null; report: AutomationReport | null; siteUrl: string; model: { name: string; endpoint: string; backend?: EvaluationBackend; authMode?: AgyAuthMode; effort?: string } | null }
+export interface AutomationSettings { showExecutionBrowser?: boolean; completeness?:CompletenessSettings; optimization?: OptimizationPolicy; followup: FollowupSettings; enabled: boolean; autoEvaluate: boolean; generationConcurrency: number; evaluationConcurrency: number; timeoutMinutes: number; evaluationBackend?: EvaluationBackend; evaluationModel: string; evaluationEndpoint: string; agy?: AgySettings; prompts: Record<Scenario, string> }
+export function resolveEvaluationModel(
+  settings: Pick<AutomationSettings, 'evaluationBackend' | 'evaluationModel' | 'evaluationEndpoint' | 'agy'>,
+  runtimeEndpoint = '',
+  frozen?: AutomationTask['model'] | null,
+): { backend: EvaluationBackend; name: string; endpoint: string; authMode?: AgyAuthMode; effort?: string } {
+  const backend: EvaluationBackend = frozen?.backend ?? (settings.evaluationBackend === 'agy' ? 'agy' : 'codex');
+  if (backend === 'agy') {
+    const authMode: AgyAuthMode = frozen?.authMode ?? (settings.agy?.authMode === 'gemini-api-key' ? 'gemini-api-key' : 'oauth');
+    const name = frozen?.name?.trim() || settings.agy?.model?.trim() || defaultAgySettings.model;
+    const effort = frozen?.effort ?? settings.agy?.effort ?? '';
+    const endpoint = authMode === 'gemini-api-key'
+      ? (frozen?.endpoint && frozen.endpoint !== 'agy://oauth'
+          ? frozen.endpoint
+          : (settings.agy?.baseUrl?.trim() || 'https://generativelanguage.googleapis.com'))
+      : 'agy://oauth';
+    return { backend: 'agy', name, endpoint, authMode, effort };
+  }
+  const name = frozen?.name?.trim() || settings.evaluationModel || 'deepseek-flash';
+  const endpoint = frozen?.endpoint?.trim() || settings.evaluationEndpoint?.trim() || runtimeEndpoint?.trim() || 'https://api.deepseek.com/responses';
+  return { backend: 'codex', name, endpoint };
+}
 export function shouldEvaluateAfterGeneration(
   task: Pick<AutomationTask, 'kind' | 'optimization' | 'optimizationRootId' | 'autoEvaluate'>,
   settings: Pick<AutomationSettings, 'autoEvaluate'>,
@@ -182,7 +233,9 @@ export const defaultFollowupSettings: FollowupSettings = {
 export const defaultAutomationSettings: AutomationSettings = {
   completeness:defaultCompletenessSettings, optimization: defaultOptimizationPolicy, followup: defaultFollowupSettings,
   enabled: false, autoEvaluate: true, showExecutionBrowser: false, generationConcurrency: 3, evaluationConcurrency: 1, timeoutMinutes: 60,
+  evaluationBackend: 'codex',
   evaluationModel: 'deepseek-flash', evaluationEndpoint: 'https://api.deepseek.com/responses',
+  agy: { ...defaultAgySettings },
   prompts: {
     materials: '根据资料包从空白站点构建完整站点。优先使用 Kooboo 自带的 skill、reference 和 tools。',
     migration: '内容站同时作为视觉参考站。在 Sandbox 克隆内容站作为输入，从空白目标站完成迁移，保留内容与视觉设计；当内容站克隆成功时，优先复用原内容站中的真实图片资源（仅在原站确无可用图时再考虑资料图或 imagePlaceholder 兜底）。',
@@ -196,3 +249,76 @@ export interface DeliveryPolicy { enabled: boolean; endpoint: string; /** Histor
 export interface DeliveryRun { id: string; policy: DeliveryPolicy; status: 'queued'|'running'|'uncertain'|'verifying'|'completed'|'failed'; forced?: boolean; targetOrigin?:string; stopped?:boolean; attempts?:number; nextAt?:number; artifacts?:MaterialFile[]; verification?:{summary:string;verified:string[];unverified:string[];outOfScope?:string[];evidence:string[]}; verificationThreadId?:string; sourceEnvironmentId: string; sourceSiteId: string; sourceUrl: string; evaluationTaskId: string; target?: {siteId: string; siteUrl: string}; attemptedAt?: number; updatedAt: number; error: string; checks: {url: string; status: number|null; ok: boolean; detail: string}[]; verifiedAt?: number }
 
 export const defaultDeliveryPolicy:DeliveryPolicy={enabled:false,endpoint:'https://launch.kooboo.nl/api/sitemigrate',auto:false,requirePassed:true,verifyWithAi:true,timeoutSeconds:180};
+
+export const SALES_DEMO_UPGRADE_RULE_PRESET: Omit<AutomationRule, 'id' | 'createdAt' | 'hash'> = {
+  name: '欧美商业旧站升级 · 首页销售 Demo（6 维 100 分）',
+  kind: 'site',
+  scenarios: ['upgrade', 'migration', 'materials'],
+  sop: `你是一名资深欧美商业网站设计总监，同时负责网站视觉与商业可信度审核。
+业务场景：为欧美线下商家批量升级官网，目前仅生成首页作为销售演示 Demo，目的是让企业老板看到升级效果后产生明确购买意愿。
+
+审核原则：
+1. 仅审核首页范围，不因未开发的子页面、后台功能或表单真实提交能力扣分。
+2. 必须严格基于宿主提供的真实截图（新站 1440×900 电脑端、新站 390×844 手机端、以及可用的原网站/参考站截图）与程序预检事实进行视觉与内容核验；若截图缺失或无法查看，必须如实标为未验证并说明缺口。
+3. 严格评分，绝不迎合；不得因为页面堆砌了现代前端元素（渐变、圆角、大卡片、重阴影、动效或药丸徽章）而给予高分。
+4. 重点审视：是否具备真实欧美商业网站的高级感、专业感与商业可信度；是否存在明显的廉价 AI 模板感或套壳感；是否像为该客户专门设计；配图是否贴合行业与真实业务；首屏是否具有足够视觉吸引力；是否完整保留了原站重要的企业名称、核心人物、联系方式、地址与核心服务；相比原网站是否有显著的升级说服力。
+5. 一票否决（Critical）：发现企业核心身份错误、虚构商业信息（如编造合作案例、假资质/假团队/假数据）、严重布局错乱、或图片与行业严重不符，必须判定不通过（Critical），无法核实的信息标记为待确认。
+6. 若页面已具备作为销售 Demo 的水准且无实际缺陷，不要为了提出建议而强行寻找问题；存在问题时需指明所属首页板块及具体、可执行的修改指令，并给出 PASS / REVISE / REGENERATE / HUMAN_REVIEW 明确结论。`,
+  references: '权重口径：前 5 项桌面端（25/20/20/15/10）+ 第 6 项移动端（10），平台同步计算综合销售总分（100 分制 = 桌面端×90% + 移动端×10%）并保留双端各自归一化得分。',
+  criteria: [
+    {
+      id: 'hero-impact',
+      label: '首屏视觉冲击力',
+      weight: 25,
+      instruction: '评估 1440×900 首屏视觉吸引力、构图聚焦、字体层级、主视觉质感、CTA 可见性与第一眼专业说服力，首屏内容不得被视口底边截断。',
+      required: false,
+      viewports: ['desktop'],
+      scopes: ['homepage'],
+    },
+    {
+      id: 'design-craft',
+      label: '整体设计质感',
+      weight: 20,
+      instruction: '评估配色克制度、版式留白节奏、图文比例、排版细节与整体高级感；严查廉价模板感、AI 生成感及过度使用渐变/圆角/卡片/阴影。',
+      required: false,
+      viewports: ['desktop'],
+      scopes: ['homepage'],
+    },
+    {
+      id: 'brand-fit',
+      label: '客户专属感与行业匹配度',
+      weight: 20,
+      instruction: '评估是否像为该客户量身定制，配图、色调、语气与行业属性是否一致；严格核对企业名称、核心人物、地址、电话及服务事实准确无误且零虚构背书。',
+      required: true,
+      viewports: ['desktop'],
+      scopes: ['homepage'],
+    },
+    {
+      id: 'upgrade-value',
+      label: '相比原网站的升级幅度',
+      weight: 15,
+      instruction: '对比原网站截图与核心商业信息，评估新首页在视觉现代感、信息可读性、信任背书呈现与转化引导上是否带来足以打动老板下单的明显升级价值。',
+      required: false,
+      viewports: ['desktop'],
+      scopes: ['homepage'],
+    },
+    {
+      id: 'homepage-layout',
+      label: '首页内容与布局',
+      weight: 10,
+      instruction: '评估首页区块结构顺序、商业信息完整度（保留原站重要商业信息）、信息密度、去重控制及 CTA 路径是否自然清晰。',
+      required: false,
+      viewports: ['desktop'],
+      scopes: ['homepage'],
+    },
+    {
+      id: 'mobile-visual',
+      label: '移动端视觉体验',
+      weight: 10,
+      instruction: '评估 390×844 手机端首屏与整页阅读体验、图文适配、按钮触控与导航菜单可用性，确保无横向溢出、遮挡或内容裁切。',
+      required: false,
+      viewports: ['mobile'],
+      scopes: ['homepage'],
+    },
+  ],
+};

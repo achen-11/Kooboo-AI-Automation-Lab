@@ -370,15 +370,16 @@ onMounted(() => {
 </script>
 
 <template>
+  <div class="checks-manager-root">
   <section class="panel settings-panel">
-    <div class="section-heading">
-      <div>
+    <div class="section-heading checks-header">
+      <div class="checks-header-copy">
         <h2><ShieldCheck :size="18" /> CHECKS.md 反模式红线库（一错一规）</h2>
         <p class="text-muted small-text">
-          每次评测前宿主自动按场景与范围冻结当前启用规则为 `CHECKS.md`；可在任意评测报告问题下点击「沉淀为 CHECKS 规则」直接增补规则或豁免。
+          每次评测前宿主自动按场景与范围冻结当前启用规则为 <code>CHECKS.md</code>；可在任意评测报告问题下点击「沉淀为 CHECKS 规则」直接增补规则或豁免。
         </p>
       </div>
-      <div class="toolbar-actions">
+      <div class="toolbar-actions checks-header-actions">
         <button type="button" class="button secondary" :disabled="regressionBusy || loading" @click="runRegression">
           <LoaderCircle v-if="regressionBusy" class="spin" :size="15" />
           <Play v-else :size="15" />
@@ -721,9 +722,17 @@ onMounted(() => {
       </article>
     </div>
   </dialog>
+  </div>
 </template>
 
 <style scoped>
+.checks-header { align-items: flex-start; }
+.checks-header-copy { min-width: 0; flex: 1; }
+.checks-header-actions { flex: none; flex-wrap: nowrap; white-space: nowrap; gap: 8px; }
+@media (max-width: 1080px) {
+  .checks-header { flex-direction: column; }
+  .checks-header-actions { flex-wrap: wrap; }
+}
 .checks-meta-strip { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
 .checks-table td { vertical-align: top; }
 .checks-rule-id { display: flex; align-items: center; gap: 6px; margin-bottom: 4px; }

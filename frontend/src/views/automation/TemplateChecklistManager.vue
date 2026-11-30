@@ -605,7 +605,7 @@ onMounted(() => {
                 v-model="check.id"
                 class="input"
                 maxlength="80"
-                pattern="[a-z][a-z0-9-]{0,79}"
+                pattern="[a-z][a-z0-9\-]{0,79}"
                 required
                 placeholder="例如：content-gutter"
               />

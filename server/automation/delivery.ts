@@ -2,7 +2,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { z } from 'zod';
-import type { AutomationTask, MaterialFile } from '../../shared/automation.js';
+import { resolveEvaluationModel, type AutomationTask, type MaterialFile } from '../../shared/automation.js';
 import type { AutomationStore } from './store.js';
 import type { Vault } from '../lib/vault.js';
 import { UnconfirmedStop } from './errors.js';
@@ -227,7 +227,8 @@ export async function verifyDelivery(task:AutomationTask,store:AutomationStore,v
     writeFileSync(resolve(work,'task.json'),JSON.stringify(store.sanitize({scope:task.scope,sourceSummary,delivery,paths}),null,2),{mode:0o600});
     writeFileSync(resolve(work,'SKILL.md'),builtInHarnessSop('delivery.sop'),{mode:0o600});
     const client=(dependencies.createClient||codexClient)(vault,directory,{...browser.env,...usage.env});
-    const options={model:vault.automation().evaluationModel,workingDirectory:work,skipGitRepoCheck:true,sandboxMode:'read-only' as const,networkAccessEnabled:false,approvalPolicy:'never' as const,webSearchMode:'disabled' as const};
+    const resolvedModel=resolveEvaluationModel(vault.automation(),vault.get().model.endpoint);
+    const options={model:resolvedModel.name,workingDirectory:work,skipGitRepoCheck:true,sandboxMode:'read-only' as const,networkAccessEnabled:false,approvalPolicy:'never' as const,webSearchMode:'disabled' as const};
     const thread=client.startThread(options);
     const outputSchema=z.toJSONSchema(verificationOutputSchema);
     const runTurn=async(promptText:string,attachImages:boolean)=>{
@@ -251,8 +252,8 @@ export async function verifyDelivery(task:AutomationTask,store:AutomationStore,v
       :'- （无预采集截图）';
     const checkSummaryText=delivery.checks.map(c=>`- ${c.url} -> status=${c.status??'null'} ok=${c.ok} (${c.detail})`).join('\n');
     const deliveryPrompt=[
-      '你是独立跨环境交付核验 Checker，处于只读多模态评审模式。严禁运行任何 shell 命令、严禁探测文件或发起网络请求；所有内容必须使用简体中文输出。',
-      '宿主已完成源站与目标站的可达性探测及双端截图预采集，并将截图作为 local_image 直接随本消息传入。请逐一对比目标站与源站双端视觉、导航、正文、图片及整体一致性。',
+      '你是独立跨环境交付核验 Checker，处于只读多模态评审模式。严禁运行任何 shell 命令、严禁探测其他文件或发起网络请求（若附带本地截图路径清单，仅允许用 read_file 读取清单中的截图）；所有内容必须使用简体中文输出。',
+      '宿主已完成源站与目标站的可达性探测及双端截图预采集，并将截图作为 local_image 或路径清单随本消息提供。请逐一对比目标站与源站双端视觉、导航、正文、图片及整体一致性。',
       '规则要求：',
       '1. 只核验迁移一致性，不重评源站原有轻微问题；不要把目标预览域自动注入的官方认领/推广浮层（如 launch.kooboo.nl/promo）判为迁移故障或写入 unverified。',
       '2. 正式域名、DNS、搜索引擎收录与未来权重、未要求的后台或无障碍审计等范围外事项写入 outOfScope，不要写入 unverified。',

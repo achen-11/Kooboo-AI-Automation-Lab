@@ -49,7 +49,7 @@ export function retainStoppedFollowupReservations(task: AutomationTask, store: A
   const budgetId = task.followup?.budgetId;
   if (!store.db.prepare("SELECT name FROM sqlite_master WHERE name='auto_model_requests'").get()) return;
   const requests = store.db.prepare(`SELECT r.id,r.charged FROM auto_model_requests r
-    JOIN auto_usage u ON u.event_id=r.id AND u.source='codex'
+    JOIN auto_usage u ON u.event_id=r.id AND u.source IN ('codex','agy')
     WHERE u.task_id=? AND ((r.account_id=? AND json_extract(u.json,'$.stage')='followup')
       OR (r.account_id=? AND json_extract(u.json,'$.stage')='planning')
       OR (r.account_id=? AND json_extract(u.json,'$.stage')='evaluation'))

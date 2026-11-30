@@ -1,5 +1,5 @@
-import type { Assessment, Criterion, Scenario, Scope } from '../../shared/automation.js';
-import type { EvaluationHumanSummary, EvaluationVerdict } from '../../shared/human-diagnostics.js';
+import { computeOverallScore, type Assessment, type Criterion, type Scenario, type Scope } from '../../shared/automation.js';
+import type { EvaluationConfidence, EvaluationHumanSummary, EvaluationVerdict, RecommendedAction } from '../../shared/human-diagnostics.js';
 
 export const BOUNDED_CHECKER_RULES_VERSION = 'bounded-v1';
 
@@ -11,7 +11,9 @@ export type BuiltinAntiPatternRuleId =
   | 'R-LAYOUT-04'
   | 'R-TYPO-01'
   | 'R-DUPE-01'
-  | 'R-TRUST-01';
+  | 'R-TRUST-01'
+  | 'R-FACT-01'
+  | 'R-AESTHETIC-01';
 export type AntiPatternRuleId = BuiltinAntiPatternRuleId | (string & {});
 
 export interface AntiPatternRule {
@@ -118,6 +120,28 @@ export const DEFAULT_ANTI_PATTERN_RULES: readonly AntiPatternRule[] = [
     criterionCap: 72,
     viewportCap: 76,
     action: '对应维度封顶 ≤ 72、视口封顶 ≤ 76；标记 Major 并补全全部联系方式及用途、删除假素材槽位或改纯文字信任条、仅首页链接改为页内锚点并本地化资源。',
+  },
+  {
+    id: 'R-FACT-01',
+    title: '企业核心身份错误或虚构商业背书（一票否决）',
+    severity: 'critical',
+    trigger:
+      '公司/律所/门店名称、主理人/律师姓名、营业地址、执业领域或核心服务、资质认证、成立年份或客户案例与原站或冻结资料明显不符或凭空捏造；无法从原站/资料核实的商业信息不得写成确定事实。',
+    exemptions: ['非旧站升级且非资料建站场景中按任务要求使用的通用演示占位文案'],
+    criterionCap: 55,
+    viewportCap: 55,
+    action: '一票否决（Critical）：对应维度与视口封顶 ≤ 55，强制 quality=failed、recommendedAction=REGENERATE、salesDemoReady=false；无法核实的信息写入 coverage.unverified。',
+  },
+  {
+    id: 'R-AESTHETIC-01',
+    title: '廉价 AI 模板感与过度装饰堆砌（非行业气质）',
+    severity: 'minor',
+    trigger:
+      '出现与客户行业气质明显违和的泛滥紫蓝渐变、满屏同质化圆角卡片、重投影或多余药丸徽章，整体呈现明显 AI 套壳模板感而非面向该客户的专属商业官网。',
+    exemptions: ['客户提供的参考站或模板本身明确采用现代科技/SaaS 渐变与卡片风格'],
+    criterionCap: 74,
+    viewportCap: 78,
+    action: '局部装饰过重记 Minor；若整页呈现明显廉价 AI 套壳感并严重违和传统专业行业气质，升格为 Major（对应维度封顶 ≤ 74、视口封顶 ≤ 78）。',
   },
 ] as const;
 
@@ -255,6 +279,9 @@ export interface BoundedCheckerPromptInput {
   pageScopeNote?: string;
   materialNotes?: string;
   extraGuidance?: string;
+  ruleSop?: string;
+  ruleReferences?: string;
+  contentSiteDigest?: string;
   antiPatternRules?: readonly AntiPatternRule[];
 }
 
@@ -287,15 +314,17 @@ export function buildBoundedCheckerPrompt(input: BoundedCheckerPromptInput): str
   const outOfScopeLines = input.presetOutOfScope.map(item => `- ${item}`).join('\n');
   const hasAttachedReference =
     input.hasReference && input.imageManifestLines.some(line => line.includes('role=reference'));
+  const hasAttachedContent = input.imageManifestLines.some(line => line.includes('role=content'));
   const manifestBlock = (() => {
     if (!input.imageManifestLines.length) return '- （无附加截图）';
-    if (!hasAttachedReference) {
+    if (!hasAttachedReference && !hasAttachedContent) {
       return input.imageManifestLines.map(item => `- ${item}`).join('\n');
     }
     const targetLines = input.imageManifestLines.filter(line => line.includes('role=target'));
     const refLines = input.imageManifestLines.filter(line => line.includes('role=reference'));
+    const contentLines = input.imageManifestLines.filter(line => line.includes('role=content'));
     const otherLines = input.imageManifestLines.filter(
-      line => !line.includes('role=target') && !line.includes('role=reference'),
+      line => !line.includes('role=target') && !line.includes('role=reference') && !line.includes('role=content'),
     );
     const groups: string[] = [];
     if (targetLines.length) {
@@ -303,6 +332,9 @@ export function buildBoundedCheckerPrompt(input: BoundedCheckerPromptInput): str
     }
     if (refLines.length) {
       groups.push('参考/源站（reference）截图：', ...refLines.map(item => `- ${item}`));
+    }
+    if (contentLines.length) {
+      groups.push('客户原网站（content，用于对比升级幅度与核对企业商业信息）截图：', ...contentLines.map(item => `- ${item}`));
     }
     if (otherLines.length) {
       groups.push('其他证据文件：', ...otherLines.map(item => `- ${item}`));
@@ -320,8 +352,8 @@ export function buildBoundedCheckerPrompt(input: BoundedCheckerPromptInput): str
     `- 任何证据缺失、视觉敷衍、核心缺陷都默认按不通过处理，先找问题、再定分档。`,
     ``,
     `【硬性执行约束（禁止自由探索 & 强制中文）】`,
-    `- 你处于只读多模态单步评审模式：严禁运行任何 shell 命令、严禁探测目录、严禁读取源码或发起网络请求。`,
-    `- 仅依据下方任务需求、程序预检事实（precheck-facts）以及随本消息直接传入的真实截图（local_image）进行视觉与语义核验，并在本轮直接返回符合 outputSchema 的严格 JSON。`,
+    `- 你处于只读多模态单步评审模式：严禁运行任何 shell 命令、严禁探测目录、严禁读取源码或发起网络请求（若宿主提供附带本地截图清单，仅允许通过 read_file 读取清单中的截图文件）。`,
+    `- 仅依据下方任务需求、程序预检事实（precheck-facts）以及随本消息直接传入或清单指定的真实截图（local_image）进行视觉与语义核验，并在本轮直接返回符合 outputSchema 的严格 JSON。`,
     `- 所有文本字段（summary、assessments[].reason、issues[].title、issues[].detail、coverage.verified/unverified/outOfScope、humanSummary 全部字段）必须严格使用简体中文输出，严禁使用英文评语或中英重复翻译条目。`,
     `- 请控制内部思考简洁高效，禁止逐张复述全部截图像素细节或做冗长铺陈；直接提炼关键视觉/排版/业务缺陷与对应证据文件名，尽快输出紧凑且合法的 JSON，避免因思考过长耗尽输出额度。`,
     ``,
@@ -338,6 +370,22 @@ export function buildBoundedCheckerPrompt(input: BoundedCheckerPromptInput): str
 
   if (input.materialNotes?.trim()) {
     sections.push('', '【冻结文字资料与附件清单】', input.materialNotes.trim());
+  }
+  if (input.contentSiteDigest?.trim()) {
+    sections.push('', '【客户原网站核心可见信息摘要（用于核对企业身份保真与升级幅度）】', input.contentSiteDigest.trim().slice(0, 2400));
+  }
+  if (input.ruleSop?.trim() || input.ruleReferences?.trim()) {
+    const sopText = [
+      input.ruleSop?.trim().slice(0, 3200),
+      input.ruleReferences?.trim() ? `参考补充：${input.ruleReferences.trim().slice(0, 1200)}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+    sections.push(
+      '',
+      '【已发布评测规则 SOP 与角色视角（必须遵守，但不得覆盖宿主 JSON Schema、证据文件名规范或范围外边界）】',
+      sopText,
+    );
   }
   if (input.extraGuidance?.trim()) {
     sections.push('', '【额外专项检查要求】', input.extraGuidance.trim());
@@ -377,6 +425,11 @@ export function buildBoundedCheckerPrompt(input: BoundedCheckerPromptInput): str
     ``,
     `【本轮附带的真实截图清单（issues / assessments 的 evidence 只能填写下方存在的裸文件名）】${referenceEvidenceRule}`,
     manifestBlock,
+    ``,
+    `【结构化输出细化要求】`,
+    `- issues[].section：尽量标明问题所在页面板块（如“页头导航”“Hero 首屏”“服务/业务介绍”“团队/资质”“页脚联系”）。`,
+    `- issues[].fixInstruction：写出具体、可执行的修改指令（说明改哪里、改成什么），不要空泛喊口号。`,
+    `- humanSummary：提炼最多 3 条最突出优点（highlights）与最多 3 条最影响转化/购买意愿的问题（topFixes），并填写 recommendedAction（PASS / REVISE / REGENERATE / HUMAN_REVIEW）、salesDemoReady（boolean）与 confidence（high / medium / low）；若页面已达 PASS 标准且无实际缺陷，严禁为了提建议而强行寻找问题。`,
   );
 
   return sections.join('\n');
@@ -390,6 +443,8 @@ export interface BoundedIssue {
   ruleId?: AntiPatternRuleId | string | null;
   viewport?: 'desktop' | 'mobile' | 'both' | null;
   criterionId?: string | null;
+  section?: string | null;
+  fixInstruction?: string | null;
 }
 
 export interface BoundedPrecheckSignalRef {
@@ -416,6 +471,7 @@ export interface BoundedVerdictResult {
   assessments: Assessment[];
   scores: { viewport: string; value: number | null }[];
   rawScores: { viewport: string; value: number | null }[];
+  overallScore: number | null;
   quality: 'passed' | 'failed' | 'unverified';
   coverage: { verified: string[]; unverified: string[]; outOfScope: string[] };
   issues: BoundedIssue[];
@@ -614,6 +670,14 @@ export function applyBoundedVerdictCaps(input: BoundedVerdictInput): BoundedVerd
     }
     return s;
   });
+  const effectiveAssessmentsForOverall = assessments.map(a => {
+    const vpCap = viewportCapMap.get(a.viewport);
+    if (a.score !== null && vpCap !== undefined && a.score > vpCap) {
+      return { ...a, score: vpCap };
+    }
+    return a;
+  });
+  const overallScore = computeOverallScore(effectiveAssessmentsForOverall, criteria);
 
   const presetOutOfScope = input.presetOutOfScope || [];
   const { keptUnverified, movedToOutOfScope } = presetOutOfScope.length
@@ -662,15 +726,47 @@ export function applyBoundedVerdictCaps(input: BoundedVerdictInput): BoundedVerd
       }
     : undefined;
 
-  if (humanSummary && humanSummary.verdict === 'ready') {
-    if (quality === 'failed') humanSummary.verdict = 'needs-fixes';
-    else if (quality === 'unverified') humanSummary.verdict = 'incomplete-check';
+  if (humanSummary) {
+    if (humanSummary.verdict === 'ready') {
+      if (quality === 'failed') humanSummary.verdict = 'needs-fixes';
+      else if (quality === 'unverified') humanSummary.verdict = 'incomplete-check';
+    }
+    const criticalCount = input.issues.filter(i => i.severity === 'critical').length;
+    const hasFactVeto = input.issues.some(i => i.severity === 'critical' && i.ruleId === 'R-FACT-01');
+    const numericScores = scores.map(s => s.value).filter((v): v is number => typeof v === 'number');
+    const minScore = numericScores.length ? Math.min(...numericScores) : null;
+    if (hasFactVeto || criticalCount >= 2 || (quality === 'failed' && minScore !== null && minScore < 55)) {
+      humanSummary.verdict = 'blocked';
+    }
+    let recommendedAction: RecommendedAction;
+    if (quality === 'passed') {
+      recommendedAction = humanSummary.recommendedAction === 'HUMAN_REVIEW' ? 'HUMAN_REVIEW' : 'PASS';
+    } else if (quality === 'unverified') {
+      recommendedAction = 'HUMAN_REVIEW';
+    } else if (
+      humanSummary.recommendedAction === 'REGENERATE' ||
+      humanSummary.verdict === 'blocked' ||
+      hasFactVeto ||
+      criticalCount >= 2 ||
+      (minScore !== null && minScore < 55)
+    ) {
+      recommendedAction = 'REGENERATE';
+    } else {
+      recommendedAction = humanSummary.recommendedAction === 'HUMAN_REVIEW' ? 'HUMAN_REVIEW' : 'REVISE';
+    }
+    const confidence: EvaluationConfidence =
+      humanSummary.confidence ??
+      (coverage.unverified.length > 0 || quality === 'unverified' ? 'low' : 'high');
+    humanSummary.recommendedAction = recommendedAction;
+    humanSummary.salesDemoReady = quality === 'passed' && recommendedAction === 'PASS';
+    humanSummary.confidence = confidence;
   }
 
   return {
     assessments,
     scores,
     rawScores,
+    overallScore,
     quality,
     coverage,
     issues: input.issues.map(i => ({ ...i, evidence: [...i.evidence] })),

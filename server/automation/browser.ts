@@ -109,7 +109,7 @@ export async function evaluationBrowser(urls:{target:string;reference:string;con
       if(binding?.viewportEvidence&&input.fullPage)throw new Error('AI Site 模板只允许逐屏取证，请使用 take_page_screenshots；禁止 fullPage');
       if(input.url){const url=new URL(input.url,urls[input.role]);if(url.origin!==new URL(urls[input.role]).origin||url.username||url.password)throw new Error('只能访问当前任务的站点');input.url=url.href;}
       const key=input.role+'-'+input.viewport;let page=pages.get(key),navigated=false,navigationStatus:number|undefined;
-      if(!page){navigated=true;const mobile=input.viewport==='mobile',roleOrigin=new URL(urls[input.role]).origin;const context=await browser.newContext({viewport:{width:mobile?390:1440,height:mobile?844:1000},isMobile:mobile,hasTouch:mobile});
+      if(!page){navigated=true;const mobile=input.viewport==='mobile',roleOrigin=new URL(urls[input.role]).origin;const context=await browser.newContext({viewport:{width:mobile?390:1440,height:mobile?844:900},isMobile:mobile,hasTouch:mobile});
         await context.route('**/*',route=>{
           if(shouldAbortNavigation(route.request(),roleOrigin,page?.mainFrame()))return route.abort().catch(()=>{});
           return route.continue().catch(()=>{});

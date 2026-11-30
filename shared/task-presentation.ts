@@ -1,6 +1,6 @@
 import type { AutomationReport, AutomationTask, TaskStatus, OptimizationPolicy, OptimizationRun } from './automation.js';
 import type { ItemDisposition } from './dispositions.js';
-import { deriveHumanNotice, type DiagnosticCategory, type HumanNotice } from './human-diagnostics.js';
+import { deriveHumanNotice, type DiagnosticCategory, type HumanNotice, type RecommendedAction } from './human-diagnostics.js';
 import type { SiteDeliveryTarget } from './site-delivery.js';
 export interface OptimizationSummary { state: OptimizationRun['state']; policy: Omit<OptimizationPolicy,'sop'>; round: number; activeTaskId: string; reportId: string | null; reason: string; nextStep: string }
 
@@ -78,7 +78,7 @@ export function taskRecoveryAction(task?: TaskRecoveryTarget): TaskRecoveryActio
 }
 export type DeliveryTask = Pick<AutomationTask, 'id' | 'kind' | 'environmentId' | 'status' | 'delivery'> & { stopped?: boolean; generatedSiteId?: string | null; report: Pick<AutomationReport, 'quality'> | null };
 export type TaskSummary = Pick<AutomationTask, 'id' | 'kind' | 'resourceId' | 'resourceName' | 'scenario' | 'scope' | 'environmentId' | 'generatedSiteId' | 'parentId' | 'evaluationTaskId' | 'stage' | 'status' | 'stopped' | 'createdAt' | 'updatedAt' | 'siteUrl' | 'usage'> & {
-  report: (Pick<AutomationReport, 'quality' | 'scores'> & { issueCount: number; unverifiedCount: number }) | null;
+  report: (Pick<AutomationReport, 'quality' | 'scores'> & { overallScore?: number | null; recommendedAction?: RecommendedAction; issueCount: number; unverifiedCount: number }) | null;
   /** Compact list results remain accessible when a later task changes the site. */
   reportCurrent?: boolean;
   attention: string;
@@ -101,7 +101,7 @@ export type TaskSummary = Pick<AutomationTask, 'id' | 'kind' | 'resourceId' | 'r
   disposition?: ItemDisposition;
 };
 export interface WorkflowActiveSummary { tasks: number; learning: number; reason: string }
-export interface TaskSnapshot { task: TaskSummary; evaluation: TaskSummary | null; active?: TaskSummary | null; currentReportId?: string | null; deliveryEnabled: boolean; delivery?: SiteDeliveryTarget | null; canForceDeliver?: boolean; forceDeliverTaskId?: string; canCompareLive?: boolean; disposition?: ItemDisposition; resourceDisposition?: ItemDisposition; workflowActive?: WorkflowActiveSummary; latest: { seq: number; time: number; message: string; taskId: string } | null }
+export interface TaskSnapshot { task: TaskSummary; evaluation: TaskSummary | null; active?: TaskSummary | null; currentReportId?: string | null; deliveryEnabled: boolean; delivery?: SiteDeliveryTarget | null; canDeliver?: boolean; deliverTaskId?: string; canForceDeliver?: boolean; forceDeliverTaskId?: string; canCompareLive?: boolean; disposition?: ItemDisposition; resourceDisposition?: ItemDisposition; workflowActive?: WorkflowActiveSummary; latest: { seq: number; time: number; message: string; taskId: string } | null }
 export interface CompactNotice { id: string; taskId: string; resourceName: string; title: string; summary: string; tab: TaskTab; createdAt: number; readAt: number | null; currentStatus?: TaskStatus; superseded: boolean }
 export interface NoticePage<T = CompactNotice> { items: T[]; total: number; unread: number; page: number; pages: number; pageSize: number }
 
@@ -137,7 +137,7 @@ export function taskSummary(task: AutomationTask): TaskSummary {
   return { id, kind, resourceId, resourceName, scenario, scope, environmentId, generatedSiteId, parentId, evaluationTaskId, stage, status, stopped, createdAt, updatedAt, siteUrl, usage,
     optimization: task.optimization ? {state:task.optimization.state,policy:{targetScore:task.optimization.policy.targetScore,maxRounds:task.optimization.policy.maxRounds,maxCostCny:task.optimization.policy.maxCostCny},round:task.optimization.rounds.at(-1)!.number,activeTaskId:task.optimization.activeTaskId,reportId:task.optimization.reportId,reason:brief(task.optimization.reason),nextStep:brief(task.optimization.nextSteps[0]||'')} : undefined,
     optimizationRootId: task.optimizationRootId, optimizationRound: task.optimizationRound,completionFirst:!!task.autonomy,hardMaxRounds:task.autonomy?.policy.hardMaxRounds,
-    report: task.report ? { quality: task.report.quality, scores: task.report.scores, issueCount: task.report.issues.length, unverifiedCount: task.report.coverage.unverified.length } : null,
+    report: task.report ? { quality: task.report.quality, scores: task.report.scores, ...(task.report.overallScore !== undefined ? { overallScore: task.report.overallScore } : {}), ...(task.report.humanSummary?.recommendedAction ? { recommendedAction: task.report.humanSummary.recommendedAction } : {}), issueCount: task.report.issues.length, unverifiedCount: task.report.coverage.unverified.length } : null,
     attention: humanAttention ? brief(humanAttention.headline) : '',
     ...(humanAttention ? { attentionCategory: humanAttention.category, humanAttention } : {}),
     nextStep: adjustNames ? '自动调整被占用的站点名称或子域名后继续原任务。' : handoffConversation ? '保留当前站点和资料，自动切换干净新会话继续完成任务。' : answerPendingInput ? '打开回答窗口直接确认或补充输入，回复 Kooboo 挂起请求后继续执行。' : brief(humanAttention?.userActions[0] || task.interruption?.nextSteps[0] || ''),

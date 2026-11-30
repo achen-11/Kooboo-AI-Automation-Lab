@@ -12,7 +12,9 @@
 
 **Kooboo 本体不在包内。** 可连接本机或远端环境，环境须配置建站模型、skill、reference、tools；管理前端须包含 `Frontend/src/components/ai-chat/core/automation-bridge.ts` 及 AI Chat 接入变更，并支持图片修复委托。普通发行版不一定含这些改动，由交付人确认实际 Kooboo 版本。“测试连接”仅验证基础 API，不代表桥接就绪。
 
-主流程内置执行浏览器，无须旧版 Chrome 插件、个人 Codex 桌面应用或个人 skill。Codex SDK / CLI 随 npm 依赖安装，使用网页配置的凭据和独立运行目录，不修改全局 Codex 配置。不要使用 `--omit=optional` 安装，Codex 的系统专用可执行文件属于可选依赖。
+主流程内置执行浏览器，无须旧版 Chrome 插件、个人 Codex 桌面应用或个人 skill。评测与 AI 跟进支持**双底座切换**：
+- **Antigravity CLI (`agy` · Gemini)**：可通过网页「系统设置 → 评测模型」一键安装到项目隔离目录 `.data/agy-runtime/bin/`（或终端执行 `npm run install:agy` / `npm run check:agy`），支持 macOS 与 Windows，不修改全局 shell 配置或 `~/.gemini/antigravity-cli/settings.json`；同时支持 **Google 账号 OAuth** 与 **Gemini API Key（AI Studio / Ultra 额度）** 两条认证路线。
+- **Codex CLI（OpenAI Responses）**：随 npm 依赖安装，用于 DeepSeek 等 OpenAI Responses 协议模型，使用网页配置的凭据和独立运行目录，不修改全局 Codex 配置。不要使用 `--omit=optional` 安装，Codex 的系统专用可执行文件属于可选依赖。
 
 不分发交付人的 `.data/`、密钥、`.env`、浏览器 profile、`node_modules/`、Git 元数据。同事首次得到独立空白工作区、自己的令牌与配置；个人任务、经验库、自定义规则不会随软件自动迁入。
 
@@ -64,7 +66,13 @@ npm ci && npm run install:browser && npm start
 出现 `Kooboo AI Automation Lab: http://127.0.0.1:4180` 后，在日常浏览器中打开该地址，无需手动登录。首次自动创建 `.data/`，执行队列默认暂停。
 
 1. **系统设置 → Kooboo 连接**：添加环境名称和地址，点击“登录连接”，输入账号密码；需要时继续输入邮箱、手机或验证器验证码。登录会检查站点列表可读，再自动加密保存该连接的访问凭据，不保存密码，也不保存其他尚未提交的设置。Kooboo 环境地址是执行浏览器访问的 origin，例如 `https://kooboo.example.com`，不带 `/_Admin`；平台访问地址是 Node 后台访问的 API origin，通常相同。账号须具有任务所需的建站、资料读写、会话读取和站点导出权限，登录成功只证明站点列表可读。已有令牌也可通过“手动填写访问令牌”录入并保存；凭据过期时点击“重新登录”。
-2. **系统设置 → 评测模型**：填 `deepseek-flash-1017`、实际可用的 Responses 兼容 API 基础地址和自己的 Key，保存后“测试图片与工具”。由交付人安全提供已验证地址，不自行猜测路径。测试发送真实图片并调用模型，有少量费用，通过后再执行任务。
+2. **系统设置 → 评测模型**：平台支持 **Antigravity CLI (`agy`)** 与 **Codex CLI** 双底座：
+   - **使用 `agy`（推荐 Gemini 路线）**：选择 `Antigravity CLI (agy · Gemini)`，若未安装可直接在页面点击**“一键自动安装 agy”**（或终端运行 `npm run install:agy`；需先保证本机网络代理可访问 Google）。安装完成后可配置并验证两条路线：
+     - **Google 账号 OAuth**：点击“启动 Google 账号登录”，在弹出的终端与浏览器中完成一次授权，再点击“重新检测登录”。
+     - **Gemini API Key（AI Studio / Ultra 额度兜底）**：填写加密保存的 Gemini API Key（可选自定义 Gemini API 地址，留空直连官方）。
+     - 选择模型（如 `gemini-3.8-flash-medium` / `gemini-4-neon-high`）并保存，点击**“测试当前配置（识图与工具）”**（若两条路线均已配置，页面还会提供另一路线的单独测试按钮）。
+   - **使用 Codex CLI（DeepSeek 等 Responses 模型）**：选择 `Codex CLI（OpenAI Responses）`，填写模型名（如 `deepseek-flash-1017`）、实际可用的 Responses 兼容 API 基础地址和自己的 Key，保存后点击“测试图片与工具”。
+   - 测试均会发送真实 PNG 图片并校验工具读取，有少量用量消耗，通过后再执行任务。
 3. **系统设置 → 任务执行**：首次生成并发和评测并发都设为 1，保留自动交接评测。核对时限、AI 跟进预算、优化目标和最大轮数；准备好后选择“持续执行”并保存。任务固定输入、规则和策略，修改默认值不会自动改写已开始任务。
 4. **费用与经验**：检查价格版本、北京时间高峰 / 闲时规则；金额为用量估算，缺失数据不能视为零费用。经验库首次为空，可从后续任务沉淀。
 

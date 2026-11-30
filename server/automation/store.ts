@@ -6,7 +6,7 @@ import type { TaskSummary } from '../../shared/task-presentation.js';
 import { deriveHumanNotice } from '../../shared/human-diagnostics.js';
 import { Conflict } from '../lib/store.js';
 import type { AutomationRule, AutomationSettings, AutomationTask, AutomationNotice, FollowupSettings, TaskInterruption, GeneratedSite, InputVersion, Resource, ResourceInput, OptimizationPolicy } from '../../shared/automation.js';
-import { defaultOptimizationPolicy, effectiveReferenceUrl, effectiveTemplateUsageMode, supportsAutomaticOptimization } from '../../shared/automation.js';
+import { defaultOptimizationPolicy, effectiveReferenceUrl, effectiveTemplateUsageMode, resolveEvaluationModel, supportsAutomaticOptimization } from '../../shared/automation.js';
 import type { NoticePage } from '../../shared/task-presentation.js';
 import { defaultCompletenessSettings } from '../../shared/completeness.js';
 import { accessibleSiteUrl } from '../../shared/site-delivery.js';
@@ -61,7 +61,7 @@ export class AutomationStore {
       CREATE INDEX IF NOT EXISTS auto_task_index_site ON auto_task_index(site_key,created_at DESC);`);
     // Backfill/repair after an upgrade or rollback; preserve original insertion ordering.
     db.transaction(() => {
-      for (const row of db.prepare("SELECT t.json FROM auto_tasks t LEFT JOIN auto_task_index h ON h.id=t.id WHERE h.id IS NULL OR t.status<>h.status OR json_extract(t.json,'$.updatedAt') IS NOT json_extract(h.json,'$.updatedAt') OR json_type(h.json,'$.summary.canAdjustSiteNames') IS NULL OR json_type(h.json,'$.summary.canHandoffConversation') IS NULL OR json_type(h.json,'$.summary.canSwitchConversation') IS NULL OR json_type(h.json,'$.summary.canAnswerPendingInput') IS NULL OR (json_extract(t.json,'$.delivery.target.siteUrl') IS NOT NULL AND json_extract(h.json,'$.delivery.targetUrl') IS NULL) OR (json_extract(t.json,'$.delivery.forced') = 1 AND json_extract(h.json,'$.delivery.forced') IS NULL) OR (json_extract(t.json,'$.autoDelivery') IS NOT NULL AND json_extract(h.json,'$.summary.autoDelivery') IS NULL) OR (json_extract(t.json,'$.autoEvaluate') IS NOT NULL AND json_extract(h.json,'$.summary.autoEvaluate') IS NULL) ORDER BY t.rowid").all()) this.indexTask(JSON.parse(row.json));
+      for (const row of db.prepare("SELECT t.json FROM auto_tasks t LEFT JOIN auto_task_index h ON h.id=t.id WHERE h.id IS NULL OR t.status<>h.status OR json_extract(t.json,'$.updatedAt') IS NOT json_extract(h.json,'$.updatedAt') OR json_type(h.json,'$.summary.canAdjustSiteNames') IS NULL OR json_type(h.json,'$.summary.canHandoffConversation') IS NULL OR json_type(h.json,'$.summary.canSwitchConversation') IS NULL OR json_type(h.json,'$.summary.canAnswerPendingInput') IS NULL OR (json_extract(t.json,'$.delivery.target.siteUrl') IS NOT NULL AND json_extract(h.json,'$.delivery.targetUrl') IS NULL) OR (json_extract(t.json,'$.delivery.forced') = 1 AND json_extract(h.json,'$.delivery.forced') IS NULL) OR (json_extract(t.json,'$.autoDelivery') IS NOT NULL AND json_extract(h.json,'$.summary.autoDelivery') IS NULL) OR (json_extract(t.json,'$.autoEvaluate') IS NOT NULL AND json_extract(h.json,'$.summary.autoEvaluate') IS NULL) OR (json_extract(t.json,'$.report.overallScore') IS NOT NULL AND json_type(h.json,'$.summary.report.overallScore') IS NULL) OR (json_extract(t.json,'$.report.humanSummary.recommendedAction') IS NOT NULL AND json_type(h.json,'$.summary.report.recommendedAction') IS NULL) ORDER BY t.rowid").all()) this.indexTask(JSON.parse(row.json));
     });
     if (!this.rules().length) {
       this.publish({ name: 'Site UI · 初始规则', kind: 'site', sop: initialSop, references: '', criteria: [
@@ -362,9 +362,12 @@ export class AutomationStore {
       if(input.optimization){
         if(!rule)throw new Conflict('自动优化需要适用的已发布评测规则');
         const policy={...defaultOptimizationPolicy,...settings.optimization,...input.optimization};
-        if(!Number.isFinite(policy.targetScore)||policy.targetScore<1||policy.targetScore>100||!Number.isInteger(policy.maxRounds)||policy.maxRounds<1||policy.maxRounds>10||policy.maxCostCny!==null&&(!Number.isFinite(policy.maxCostCny)||policy.maxCostCny<=0))throw new Conflict('优化目标、轮数或费用上限不合法');
+        if(!Number.isFinite(policy.targetScore)||policy.targetScore<1||policy.targetScore>100||!Number.isInteger(policy.maxRounds)||policy.maxRounds<1||policy.maxRounds>10||policy.maxCostCny!==null&&(!Number.isFinite(policy.maxCostCny)||policy.maxCostCny<=0)||(policy.maxRegenerates!==undefined&&(!Number.isInteger(policy.maxRegenerates)||policy.maxRegenerates<0||policy.maxRegenerates>3)))throw new Conflict('优化目标、轮数、重建上限或费用上限不合法');
         const revision=randomUUID();task.siteRevision=revision;
-        task.model={name:settings.evaluationModel,endpoint:settings.evaluationEndpoint};
+        const resolvedModel=resolveEvaluationModel(settings);
+        task.model=resolvedModel.backend==='agy'
+          ?{name:resolvedModel.name,endpoint:resolvedModel.endpoint,backend:'agy',authMode:resolvedModel.authMode,effort:resolvedModel.effort}
+          :{name:resolvedModel.name,endpoint:resolvedModel.endpoint};
         task.optimization={policy:structuredClone(policy),state:'waiting-evaluation',rounds:[{number:0,revision,generationTaskId:task.id,startedAt:now}],activeTaskId:task.id,currentRevision:revision,reportId:null,noImprovement:0,reason:'',nextSteps:[],recoveryPolicy:structuredClone(settings.followup),threshold:80};
       }
       this.put(task);this.event(task.id,effectiveAutoEvaluate===false?'任务已入队，输入版本已固定（已关闭自动评测）':'任务已入队，输入版本及评测规则已固定');

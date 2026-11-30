@@ -5,7 +5,7 @@ import type { PublicSettings, RuntimeSettings } from '../../shared/types.js';
 import { settingsSchema } from './validation.js';
 import { Conflict } from './store.js';
 import type { KoobooConnectionInput } from '../../shared/kooboo-auth.js';
-import { defaultAutomationSettings, defaultDeliveryPolicy, defaultFollowupSettings, defaultOptimizationPolicy, type AutomationSettings } from '../../shared/automation.js';
+import { defaultAgySettings, defaultAutomationSettings, defaultDeliveryPolicy, defaultFollowupSettings, defaultOptimizationPolicy, type AgyEffort, type AutomationSettings } from '../../shared/automation.js';
 import { defaultUpdateRepository, type UpdateSource } from '../../shared/update.js';
 import { builtInHarnessSop, resolveHarnessSop } from '../automation/harness.js';
 import type { HarnessSopKey } from '../../shared/harness.js';
@@ -51,7 +51,7 @@ export class Vault {
   get(): RuntimeSettings { this.refresh(); return structuredClone({ ...this.current, execution: this.current.execution || { timeoutSeconds: 300, captureAttempts: 2 } }); }
   public(): PublicSettings {
     this.refresh();
-    const { model, environments, updateSource: _updateSource, deliveryDefaults: _deliveryDefaults, ...rest } = this.current;
+    const { model, environments, updateSource: _updateSource, deliveryDefaults: _deliveryDefaults, agyAuth, ...rest } = this.current;
     const defaults = resolveDeliveryDefaults(this.current);
     const reusable = !defaults.token ? environments.find(env => Boolean(env.delivery?.token)) : undefined;
     return {
@@ -66,6 +66,7 @@ export class Vault {
         endpointFromEnv: defaults.endpointFromEnv,
         ...(reusable ? { reusableEnvironmentId: reusable.id, reusableEnvironmentName: reusable.name || reusable.origin } : {}),
       },
+      agyAuth: { hasGeminiApiKey: Boolean(agyAuth?.geminiApiKey) },
       model: { endpoint: model.endpoint, name: model.name, hasApiKey: Boolean(model.apiKey) },
       environments: environments.map(({ token, delivery, ...env }) => ({
         ...env,
@@ -87,10 +88,11 @@ export class Vault {
     const input = settingsSchema.parse(settings);
     if (!credentials || ![credentials.ingestToken, credentials.readToken].every(token => typeof token === 'string' && token.length >= 32 && token.length < 201)) throw new Error('迁移令牌不合法');
     if (this.current.model.endpoint || this.current.environments.length) throw new Error('目标已有配置，不能覆盖');
-    const { deliveryDefaults: importedDefaults, ...restInput } = input;
+    const { deliveryDefaults: importedDefaults, agyAuth: importedAgyAuth, ...restInput } = input;
     this.current = {
       ...restInput,
       ...(importedDefaults ? { deliveryDefaults: { endpoint: importedDefaults.endpoint.trim(), token: importedDefaults.token || '' } } : {}),
+      ...(importedAgyAuth ? { agyAuth: { geminiApiKey: importedAgyAuth.geminiApiKey || '' } } : {}),
       model: { endpoint: input.model.endpoint, name: input.model.name, apiKey: input.model.apiKey || '' },
       environments: input.environments.map(env => ({ id: env.id, name: env.name, origin: env.origin, apiOrigin: env.apiOrigin, token: env.token || '',defaultRootDomain:env.defaultRootDomain,...(env.cloneFallbackEnvironmentId?{cloneFallbackEnvironmentId:env.cloneFallbackEnvironmentId}:{}),...(env.delivery?{delivery:{...env.delivery,verifyWithAi:env.delivery.verifyWithAi??true,token:env.delivery.token||''}}:{}) })),
     };
@@ -106,10 +108,16 @@ export class Vault {
           token: input.deliveryDefaults.clearToken ? '' : input.deliveryDefaults.token || this.current.deliveryDefaults?.token || '',
         }
       : this.current.deliveryDefaults;
+    const agyAuth = input.agyAuth
+      ? {
+          geminiApiKey: input.agyAuth.clearGeminiApiKey ? '' : input.agyAuth.geminiApiKey || this.current.agyAuth?.geminiApiKey || '',
+        }
+      : this.current.agyAuth;
     this.current = {
       automation: this.current.automation,
       updateSource: this.current.updateSource,
       ...(deliveryDefaults ? { deliveryDefaults } : {}),
+      ...(agyAuth ? { agyAuth } : {}),
       threshold: input.threshold, paused: input.paused, execution: input.execution,
       model: { endpoint: input.model.endpoint.replace(/\/$/, ''), name: input.model.name, apiKey: input.model.clearKey ? '' : input.model.apiKey || this.current.model.apiKey },
       environments: input.environments.map((env) => {
@@ -185,11 +193,25 @@ export class Vault {
       ? rawEndpoint.replace(/\/chat\/completions\/?$/, '/responses')
       : normalizedRuntimeEndpoint || defaultAutomationSettings.evaluationEndpoint;
     const evaluationModel = saved?.evaluationModel?.trim() || defaultAutomationSettings.evaluationModel;
+    const evaluationBackend = saved?.evaluationBackend === 'agy' ? 'agy' : 'codex';
+    const rawEffort = saved?.agy?.effort || '';
+    const effort: AgyEffort = (['', 'low', 'medium', 'high', 'xhigh', 'max'] as const).includes(rawEffort as AgyEffort) ? (rawEffort as AgyEffort) : '';
+    const agy = {
+      ...defaultAgySettings,
+      ...saved?.agy,
+      authMode: saved?.agy?.authMode === 'gemini-api-key' ? ('gemini-api-key' as const) : ('oauth' as const),
+      model: saved?.agy?.model?.trim() || defaultAgySettings.model,
+      effort,
+      baseUrl: saved?.agy?.baseUrl?.trim() || '',
+      binaryPath: saved?.agy?.binaryPath?.trim() || '',
+    };
     return structuredClone({
       ...defaultAutomationSettings,
       ...saved,
+      evaluationBackend,
       evaluationEndpoint,
       evaluationModel,
+      agy,
       completeness,
       optimization,
       followup,

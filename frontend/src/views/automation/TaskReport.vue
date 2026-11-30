@@ -2,7 +2,11 @@
 import { computed, ref } from 'vue';
 import { LoaderCircle, FileText, ExternalLink, ChevronDown, ChevronRight, Columns2, Image, Download, ShieldCheck } from '@lucide/vue';
 import { taskStatusNames, type AutomationReport, type AutomationRule, type OptimizationProgress, type Scenario } from '../../../../shared/automation';
-import { deriveEvaluationHumanSummary, evaluationVerdictLabels } from '../../../../shared/human-diagnostics';
+import {
+  deriveEvaluationHumanSummary,
+  evaluationVerdictLabels,
+  recommendedActionLabels,
+} from '../../../../shared/human-diagnostics';
 import Disclosure from '../../components/Disclosure.vue';
 import TablePagination from '../../components/TablePagination.vue';
 import CompletenessReport from '../../components/CompletenessReport.vue';
@@ -78,6 +82,17 @@ const verdictClass: Record<string, string> = {
   blocked: 'failed',
   'incomplete-check': 'pending',
 };
+const actionBadgeClass: Record<string, string> = {
+  PASS: 'completed',
+  REVISE: 'pending',
+  REGENERATE: 'failed',
+  HUMAN_REVIEW: 'pending',
+};
+const confidenceLabels: Record<string, string> = {
+  high: '置信度：高',
+  medium: '置信度：中',
+  low: '置信度：低',
+};
 </script>
 
 <template>
@@ -95,6 +110,23 @@ const verdictClass: Record<string, string> = {
           <span v-if="humanSummary" class="status-badge" :class="verdictClass[humanSummary.verdict]">
             {{ evaluationVerdictLabels[humanSummary.verdict] }}
           </span>
+          <span
+            v-if="humanSummary?.recommendedAction"
+            class="status-badge"
+            :class="actionBadgeClass[humanSummary.recommendedAction] || 'pending'"
+          >
+            {{ recommendedActionLabels[humanSummary.recommendedAction] }}
+          </span>
+          <span
+            v-if="humanSummary?.salesDemoReady !== undefined"
+            class="status-badge"
+            :class="humanSummary.salesDemoReady ? 'completed' : 'pending'"
+          >
+            {{ humanSummary.salesDemoReady ? '可作销售 Demo' : '暂不建议作 Demo' }}
+          </span>
+          <span v-if="humanSummary?.confidence" class="text-muted small-text">
+            {{ confidenceLabels[humanSummary.confidence] || humanSummary.confidence }}
+          </span>
           <span v-if="data.evaluation" class="text-muted small-text">
             {{ scopeName(data.evaluation.scope) }} · {{ formatDate(data.evaluation.createdAt) }}
           </span>
@@ -105,6 +137,10 @@ const verdictClass: Record<string, string> = {
       </div>
 
       <div class="report-compact-scores">
+        <div v-if="typeof data.report.overallScore === 'number'" class="report-compact-score overall">
+          <span>综合加权分</span>
+          <strong>{{ data.report.overallScore }}</strong>
+        </div>
         <div v-for="item in data.report.scores" :key="item.viewport" class="report-compact-score">
           <span>{{ names[item.viewport] || item.viewport }}</span>
           <strong>{{ item.value ?? '—' }}</strong>
@@ -144,9 +180,11 @@ const verdictClass: Record<string, string> = {
       <article v-for="(issue, index) in data.report.issues" :key="index" class="report-issue">
         <div class="issue-heading">
           <span class="status-badge" :class="issue.severity === 'minor' ? 'pending' : 'failed'">{{ severity[issue.severity] }}</span>
+          <span v-if="issue.section" class="status-badge issue-section-badge">{{ issue.section }}</span>
           <h3>{{ issue.title }}</h3>
         </div>
         <p class="task-prose">{{ issue.detail }}</p>
+        <p v-if="issue.fixInstruction" class="issue-fix-callout"><strong>修改指令：</strong>{{ issue.fixInstruction }}</p>
         <button v-if="issue.evidence.length" class="text-action issue-evidence-toggle" :aria-expanded="issueOpen === index" @click="issueOpen = issueOpen === index ? null : index">
           <ChevronDown v-if="issueOpen === index" :size="16" />
           <ChevronRight v-else :size="16" />
@@ -330,6 +368,10 @@ const verdictClass: Record<string, string> = {
 .human-eval-title h2{margin:0}
 .report-compact-scores{display:flex;align-items:center;flex-wrap:wrap;gap:14px 24px}
 .report-compact-score{display:flex;align-items:baseline;gap:8px;padding:8px 14px;border-radius:10px;background:var(--field);font-variant-numeric:tabular-nums}
+.report-compact-score.overall{background:#eef4ff;border:1px solid #d4e3ff;color:#193b7a}
+.report-compact-score.overall>span{color:#3b5a99}
+.issue-section-badge{background:#f1f5f9;color:#475569;border:1px solid #e2e8f0}
+.issue-fix-callout{margin:8px 0 0;padding:9px 12px;border-radius:8px;background:#f6f9ff;border-left:3px solid var(--blue);font-size:13px;line-height:1.65;color:#24344d}
 .report-compact-score>span{font-size:12px;color:var(--muted)}
 .report-compact-score>strong{font-size:26px;font-weight:700}
 .human-eval-headline{margin:0;flex:1;min-width:220px;font-size:15px;font-weight:600;color:var(--ink);line-height:1.5}

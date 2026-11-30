@@ -13,13 +13,13 @@ function count(value:unknown):number|null { return typeof value==='number'&&Numb
 export function normalizeUsage(raw:Record<string,unknown>|null):TokenUsage|null {
   if(!raw)return null;
   const r=raw as any;
-  const input=count(r.input_tokens??r.prompt_tokens??r.inputTokens??r.inputTokenCount??r.promptTokens),output=count(r.output_tokens??r.completion_tokens??r.outputTokens??r.outputTokenCount??r.completionTokens);
+  const input=count(r.input_tokens??r.prompt_tokens??r.inputTokens??r.inputTokenCount??r.promptTokens??r.promptTokenCount),output=count(r.output_tokens??r.completion_tokens??r.outputTokens??r.outputTokenCount??r.completionTokens??r.candidatesTokenCount);
   if(input===null||output===null)return null;
-  const cached=count(r.input_tokens_details?.cached_tokens??r.prompt_tokens_details?.cached_tokens??r.prompt_cache_hit_tokens??r.cached_input_tokens??r.cachedInputTokens??r.cachedInputTokenCount);
+  const cached=count(r.input_tokens_details?.cached_tokens??r.prompt_tokens_details?.cached_tokens??r.prompt_cache_hit_tokens??r.cached_input_tokens??r.cachedInputTokens??r.cachedInputTokenCount??r.cachedContentTokenCount);
   const missed=count(r.prompt_cache_miss_tokens);
   const actual=cached??(missed!==null?input-missed:null);
   if(actual!==null&&(actual<0||actual>input))return null;
-  return {input,output,cached:actual,reasoning:count(r.output_tokens_details?.reasoning_tokens??r.completion_tokens_details?.reasoning_tokens??r.reasoning_output_tokens??r.reasoningTokens??r.reasoningTokenCount)};
+  return {input,output,cached:actual,reasoning:count(r.output_tokens_details?.reasoning_tokens??r.completion_tokens_details?.reasoning_tokens??r.reasoning_output_tokens??r.reasoningTokens??r.reasoningTokenCount??r.thoughtsTokenCount??r.thinking_tokens)};
 }
 export function priceBand(time:number,price:PriceSnapshot):'peak'|'offpeak'|'unknown' {
   const date=new Date(time+8*3600000),day=date.toISOString().slice(0,10),weekday=date.getUTCDay(),hour=date.getUTCHours()+date.getUTCMinutes()/60;

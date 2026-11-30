@@ -98,10 +98,10 @@ test('evaluation browser registers every frame and observation and blocks templa
   try{
     browser=await evaluationBrowser({target:currentUrl,reference:'',content:''},work,new AbortController().signal,[],()=>{checkpoints++;},{taskId:'task',siteRevision:'r1',viewportEvidence:true});
     const first=await browser.capture({action:'take_page_screenshots',role:'target',url:'/',maxScreenshots:2}) as PageScreenshotsReceipt;
-    assert.equal(first.screenshots.length,2);assert.equal(first.nextStartY,1700);assert.equal(browser.artifacts.length,4);assert.equal(checkpoints,2);
+    assert.equal(first.screenshots.length,2);assert.equal(first.nextStartY,1530);assert.equal(browser.artifacts.length,4);assert.equal(checkpoints,2);
     assert.ok(first.screenshots.every(s=>!('snapshot' in s)&&!('text' in s)),'receipt stays compact; no automatic image or full text attachment');
     const before=navigation.length;
-    const next=await browser.capture({action:'take_page_screenshots',role:'target',url:'/',startY:1700}) as PageScreenshotsReceipt;
+    const next=await browser.capture({action:'take_page_screenshots',role:'target',url:'/',startY:1530}) as PageScreenshotsReceipt;
     assert.equal(next.coverageComplete,true);assert.equal(navigation.length,before,'same-URL continuation keeps the browser session');
     assert.equal(browser.artifacts.length,8);
     for(const frame of [...first.screenshots,...next.screenshots]){

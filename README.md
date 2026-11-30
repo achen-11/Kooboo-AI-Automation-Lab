@@ -73,6 +73,7 @@ AI Site 模板的生成参考研究与独立评测使用 `take_page_screenshots`
 ```sh
 npm install
 npm run install:browser
+npm run install:agy   # 可选：若使用 Antigravity CLI (agy) 作为 Gemini 评测底座，也可在系统设置 UI 一键安装
 npm run build
 npm start
 ```

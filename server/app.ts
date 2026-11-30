@@ -25,6 +25,7 @@ import { normalizeSiteDomain } from './lib/site-domain.js';
 import { AutomationStore } from './automation/store.js';
 import { AutomationWorker } from './automation/worker.js';
 import { registerAutomationApi } from './automation/api.js';
+import { resolveAgyBinary } from './automation/agy-runtime.js';
 import { registerDiagnosticApi } from './diagnostics/api.js';
 import { BackgroundWorkers } from './background.js';
 import { registerUpdateApi } from './updates/api.js';
@@ -123,7 +124,8 @@ export async function createApp(options: { directory: string; serveWeb?: boolean
   app.post('/api/logout', async (_request, reply) => { session = randomUUID() + randomUUID(); reply.header('Set-Cookie', 'evaluator_session=; HttpOnly; SameSite=Strict; Path=/api; Max-Age=0'); return { ok: true }; });
   app.get('/api/health', async () => {
     const settings = vault.get();
-    return { ok: true, version: runningVersion, maintenance: inMaintenance(directory), pipelineVersion: 1, executor: 'openai-compatible-tool-agent', paused: settings.paused, modelReady: Boolean(settings.model.endpoint && settings.model.name), browserReady: existsSync(chromium.executablePath()), storage: 'sqlite', worker: options.startWorker !== false, workerReady: automationWorker instanceof BackgroundWorkers ? automationWorker.healthy : options.startWorker !== false, homeOnly: true };
+    const agyBinary = resolveAgyBinary(directory, vault.automation().agy?.binaryPath);
+    return { ok: true, version: runningVersion, maintenance: inMaintenance(directory), pipelineVersion: 1, executor: 'openai-compatible-tool-agent', paused: settings.paused, modelReady: Boolean(settings.model.endpoint && settings.model.name), browserReady: existsSync(chromium.executablePath()), agyReady: agyBinary.source !== 'missing', storage: 'sqlite', worker: options.startWorker !== false, workerReady: automationWorker instanceof BackgroundWorkers ? automationWorker.healthy : options.startWorker !== false, homeOnly: true };
   });
   app.get('/api/settings', async (_request, reply) => { reply.header('Cache-Control', 'no-store'); return vault.public(); });
   app.put('/api/settings', async (request) => vault.update(request.body));

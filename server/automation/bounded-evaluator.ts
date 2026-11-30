@@ -60,7 +60,7 @@ export const MAX_REFERENCE_IMAGES_PER_VIEWPORT = 5;
 export interface BatchImage {
   name: string;
   absPath: string;
-  role: 'target' | 'reference';
+  role: 'target' | 'reference' | 'content';
   viewport: 'desktop' | 'mobile';
   sha256: string;
   width: number | null;
@@ -85,6 +85,8 @@ export function createBoundedTurnIssueSchema(allowedRuleIds: readonly string[]) 
       criterionId: z.string().min(1).nullable(),
       title: z.string().min(1).max(200),
       detail: z.string().min(1).max(2000),
+      section: z.string().min(1).max(200).nullable().optional(),
+      fixInstruction: z.string().min(1).max(1000).nullable().optional(),
       evidence: z.array(z.string().min(1)).min(1).max(20),
     })
     .strict();
@@ -119,6 +121,9 @@ export function createBoundedTurnOutputSchema(allowedRuleIds: readonly string[])
       humanSummary: z
         .object({
           verdict: z.enum(['ready', 'needs-fixes', 'blocked', 'incomplete-check']),
+          recommendedAction: z.enum(['PASS', 'REVISE', 'REGENERATE', 'HUMAN_REVIEW']).nullable().optional(),
+          salesDemoReady: z.boolean().nullable().optional(),
+          confidence: z.enum(['high', 'medium', 'low']).nullable().optional(),
           headline: z.string().min(1).max(300),
           highlights: z.array(z.string().min(1).max(300)).max(6),
           topFixes: z.array(z.string().min(1).max(400)).max(6),
@@ -339,7 +344,7 @@ export function sampleReferenceImages(images: readonly BatchImage[], maxCount: n
 export function hasCompleteRetainedCapture(
   artifacts: MaterialFile[],
   work: string,
-  role: 'target' | 'reference',
+  role: 'target' | 'reference' | 'content',
   viewport: 'desktop' | 'mobile',
   targetUrl?: string,
 ): boolean {
@@ -373,7 +378,7 @@ export function hasCompleteRetainedCapture(
 export function collectBatchImages(
   artifacts: MaterialFile[],
   work: string,
-  role: 'target' | 'reference',
+  role: 'target' | 'reference' | 'content',
   viewport: 'desktop' | 'mobile',
   targetUrl?: string,
   maxBaseImages = MAX_SCREENSHOTS_PER_VIEWPORT,
@@ -530,7 +535,7 @@ export function extractBlockingCaptureGaps(
 export async function captureFullPageScreenshots(params: {
   browser: Pick<Awaited<ReturnType<typeof evaluationBrowser>>, 'capture'>;
   signal: AbortSignal;
-  role: 'target' | 'reference';
+  role: 'target' | 'reference' | 'content';
   viewport: 'desktop' | 'mobile';
   url: string;
   label: string;
@@ -861,12 +866,54 @@ export function mergeBoundedIssues(batchIssueLists: readonly (readonly BoundedIs
       if (existing) {
         existing.evidence = [...new Set([...existing.evidence, ...issue.evidence])];
         if (existing.viewport !== issue.viewport) existing.viewport = 'both';
+        if (!existing.section && issue.section) existing.section = issue.section;
+        if (!existing.fixInstruction && issue.fixInstruction) existing.fixInstruction = issue.fixInstruction;
         continue;
       }
-      merged.push({ ...issue, evidence: [...issue.evidence] });
+      merged.push({
+        ...issue,
+        ...(issue.section ? { section: issue.section } : {}),
+        ...(issue.fixInstruction ? { fixInstruction: issue.fixInstruction } : {}),
+        evidence: [...issue.evidence],
+      });
     }
   }
   return merged;
+}
+
+const RECOMMENDED_ACTION_RANK = {
+  REGENERATE: 4,
+  HUMAN_REVIEW: 3,
+  REVISE: 2,
+  PASS: 1,
+} as const;
+
+const CONFIDENCE_RANK = {
+  low: 3,
+  medium: 2,
+  high: 1,
+} as const;
+
+export function extractContentSiteDigest(artifacts: readonly MaterialFile[], work: string): string {
+  const obsFile = artifacts.find(f => f.role === 'content' && f.type === 'application/json');
+  if (!obsFile) return '';
+  try {
+    const raw = JSON.parse(readFileSync(resolve(work, 'evidence', obsFile.name), 'utf8')) as {
+      title?: unknown;
+      url?: unknown;
+      text?: unknown;
+    };
+    const title = typeof raw.title === 'string' ? raw.title.replace(/\s+/g, ' ').trim() : '';
+    const url = typeof raw.url === 'string' ? raw.url.trim() : '';
+    const bodyText = typeof raw.text === 'string' ? raw.text.replace(/\s+/g, ' ').trim() : '';
+    const parts: string[] = [];
+    if (url) parts.push(`源站 URL：${url}`);
+    if (title) parts.push(`源站标题：${title}`);
+    if (bodyText) parts.push(`源站可见正文摘录：${bodyText.slice(0, 1200)}`);
+    return parts.join('\n');
+  } catch {
+    return '';
+  }
 }
 
 export function mergeBoundedHumanSummary(
@@ -898,8 +945,36 @@ export function mergeBoundedHumanSummary(
     0.55,
   ).join('；');
 
+  const actions = summaries
+    .map(s => s.recommendedAction)
+    .filter((a): a is NonNullable<EvaluationHumanSummary['recommendedAction']> => Boolean(a));
+  const recommendedAction = actions.length
+    ? actions.reduce((best, cur) =>
+        RECOMMENDED_ACTION_RANK[cur] > RECOMMENDED_ACTION_RANK[best] ? cur : best,
+      )
+    : undefined;
+
+  const readyFlags = summaries
+    .map(s => s.salesDemoReady)
+    .filter((v): v is boolean => typeof v === 'boolean');
+  const salesDemoReady = readyFlags.length
+    ? quality === 'passed' && verdict === 'ready' && readyFlags.every(Boolean)
+    : undefined;
+
+  const confidences = summaries
+    .map(s => s.confidence)
+    .filter((c): c is NonNullable<EvaluationHumanSummary['confidence']> => Boolean(c));
+  const confidence = confidences.length
+    ? confidences.reduce((lowest, cur) =>
+        CONFIDENCE_RANK[cur] > CONFIDENCE_RANK[lowest] ? cur : lowest,
+      )
+    : undefined;
+
   return {
     verdict,
+    ...(recommendedAction ? { recommendedAction } : {}),
+    ...(salesDemoReady !== undefined ? { salesDemoReady } : {}),
+    ...(confidence ? { confidence } : {}),
     headline,
     highlights,
     topFixes,
@@ -1006,26 +1081,46 @@ export function planHomepageBatches(params: {
   requiredViewports: readonly ('desktop' | 'mobile')[];
   targetDesktop: readonly BatchImage[];
   refDesktop: readonly BatchImage[];
+  contentDesktop?: readonly BatchImage[];
   targetMobile: readonly BatchImage[];
   refMobile: readonly BatchImage[];
+  contentMobile?: readonly BatchImage[];
   prechecks: readonly ViewportVisualPrecheck[];
 }): PlannedHomepageBatch[] {
-  const { criteria, requiredViewports, targetDesktop, refDesktop, targetMobile, refMobile, prechecks } = params;
+  const {
+    criteria,
+    requiredViewports,
+    targetDesktop,
+    refDesktop,
+    contentDesktop = [],
+    targetMobile,
+    refMobile,
+    contentMobile = [],
+    prechecks,
+  } = params;
   const scopedCriteria = criteria.filter(c => c.scopes.includes('homepage'));
   const desktopImages = [...targetDesktop, ...refDesktop];
   const mobileImages = [...targetMobile, ...refMobile];
   const totalImages = desktopImages.length + mobileImages.length;
 
+  const pickFittingContent = (existingCount: number, candidates: readonly BatchImage[], cap: number): BatchImage[] => {
+    const slots = Math.max(0, cap - existingCount);
+    return candidates.slice(0, slots);
+  };
+
   if (
     totalImages <= SINGLE_TURN_IMAGE_LIMIT ||
     (requiredViewports.length <= 1 && totalImages <= MAX_HOMEPAGE_BATCH_IMAGES)
   ) {
+    const cap = requiredViewports.length <= 1 ? MAX_HOMEPAGE_BATCH_IMAGES : SINGLE_TURN_IMAGE_LIMIT;
+    const baseCombined = [...desktopImages, ...mobileImages];
+    const fittingContent = pickFittingContent(baseCombined.length, [...contentDesktop, ...contentMobile], cap);
     return [
       {
         label: '双端',
         viewports: [...requiredViewports],
         criteria: scopedCriteria,
-        images: [...desktopImages, ...mobileImages],
+        images: [...baseCombined, ...fittingContent],
         prechecks: [...prechecks],
       },
     ];
@@ -1035,16 +1130,19 @@ export function planHomepageBatches(params: {
   for (const viewport of requiredViewports) {
     const vpTarget = viewport === 'desktop' ? targetDesktop : targetMobile;
     const vpRef = viewport === 'desktop' ? refDesktop : refMobile;
+    const vpContent = viewport === 'desktop' ? contentDesktop : contentMobile;
     const vpPrechecks = prechecks.filter(p => p.snapshot.viewport === viewport);
     const vpCriteria = scopedCriteria.filter(c => c.viewports.includes(viewport));
     if (!vpCriteria.length) continue;
 
     if (vpTarget.length + vpRef.length <= MAX_HOMEPAGE_BATCH_IMAGES) {
+      const baseVpImages = [...vpTarget, ...vpRef];
+      const fittingContent = pickFittingContent(baseVpImages.length, vpContent, MAX_HOMEPAGE_BATCH_IMAGES);
       batches.push({
         label: viewport,
         viewports: [viewport],
         criteria: vpCriteria,
-        images: [...vpTarget, ...vpRef],
+        images: [...baseVpImages, ...fittingContent],
         prechecks: vpPrechecks,
       });
       continue;
@@ -1079,7 +1177,10 @@ export function planHomepageBatches(params: {
       const refSlice = pickRefWindow(i);
       const probeSlice =
         i === 0 ? probeTarget.slice(0, Math.max(0, MAX_HOMEPAGE_BATCH_IMAGES - targetSlice.length - refSlice.length)) : [];
-      const sliceImages = [...targetSlice, ...probeSlice, ...refSlice];
+      const baseSliceImages = [...targetSlice, ...probeSlice, ...refSlice];
+      const contentSlice =
+        i === 0 ? pickFittingContent(baseSliceImages.length, vpContent.slice(0, 1), MAX_HOMEPAGE_BATCH_IMAGES) : [];
+      const sliceImages = [...baseSliceImages, ...contentSlice];
       const sliceCriteria = i === 0 ? vpCriteria : nonHeroCriteria.length ? nonHeroCriteria : vpCriteria;
       const scrollValues = targetSlice
         .map(img => img.scrollY)
@@ -1138,6 +1239,8 @@ export async function executeBoundedHomepageEvaluation(params: {
 
   const criteria = task.rule!.criteria.filter(c => c.scopes.includes('homepage'));
   const hasReference = Boolean(refOrContent.trim());
+  const trimmedContentUrl = input.contentUrl?.trim() || '';
+  const hasDistinctContent = Boolean(trimmedContentUrl && trimmedContentUrl !== refOrContent.trim());
   const hasMaterials = Boolean(input.files?.length);
   const presetOutOfScope = defaultOutOfScope({
     scenario: task.scenario,
@@ -1204,6 +1307,29 @@ export async function executeBoundedHomepageEvaluation(params: {
             );
           }
         }
+
+        if (hasDistinctContent && !hasCompleteRetainedCapture(browser.artifacts, work, 'content', viewport)) {
+          try {
+            const capturedContent = await captureFullPageScreenshots({
+              browser,
+              signal,
+              role: 'content',
+              viewport,
+              url: trimmedContentUrl,
+              label: `业务源站（content） ${viewport}`,
+              settleTimeoutMs: 10000,
+              maxTotalScreenshots: 2,
+              chunkSize: 2,
+            });
+            captureNotes.push(...capturedContent.notes);
+          } catch (error) {
+            captureNotes.push(
+              `业务源站（content）${viewport} 对比截图未成功（不阻断评测）：${
+                error instanceof Error ? error.message : String(error)
+              }`,
+            );
+          }
+        }
       }
       writeFileSync(
         resolve(work, 'precheck-facts.json'),
@@ -1257,6 +1383,13 @@ export async function executeBoundedHomepageEvaluation(params: {
         MAX_REFERENCE_IMAGES_PER_VIEWPORT,
       )
     : [];
+  const contentDesktop = hasDistinctContent
+    ? collectBatchImages(browser.artifacts, work, 'content', 'desktop', undefined, 2).slice(0, 2)
+    : [];
+  const contentMobile = hasDistinctContent
+    ? collectBatchImages(browser.artifacts, work, 'content', 'mobile', undefined, 2).slice(0, 2)
+    : [];
+  const contentSiteDigest = hasDistinctContent ? extractContentSiteDigest(browser.artifacts, work) : '';
 
   const requiredViewports = [...new Set(criteria.flatMap(c => c.viewports))] as ('desktop' | 'mobile')[];
   const batches = planHomepageBatches({
@@ -1264,11 +1397,19 @@ export async function executeBoundedHomepageEvaluation(params: {
     requiredViewports,
     targetDesktop,
     refDesktop,
+    contentDesktop,
     targetMobile,
     refMobile,
+    contentMobile,
     prechecks,
   });
-  const totalImages = targetDesktop.length + refDesktop.length + targetMobile.length + refMobile.length;
+  const totalImages =
+    targetDesktop.length +
+    refDesktop.length +
+    targetMobile.length +
+    refMobile.length +
+    contentDesktop.length +
+    contentMobile.length;
 
   const allSignals = prechecks.flatMap(p => p.signals);
   store.event(
@@ -1342,6 +1483,9 @@ export async function executeBoundedHomepageEvaluation(params: {
         scope: task.scope,
         siteUrl: site.url,
         description: input.description || task.message || '',
+        ruleSop: task.rule?.sop,
+        ruleReferences: task.rule?.references,
+        ...(contentSiteDigest ? { contentSiteDigest } : {}),
         criteria: batch.criteria,
         presetOutOfScope,
         precheckDigest: formatPrecheckDigest(batch.prechecks),
@@ -1445,6 +1589,11 @@ export async function executeBoundedHomepageEvaluation(params: {
   const mergedHumanInput = mergeBoundedHumanSummary(
     batchResults.map(r => ({
       verdict: r.humanSummary.verdict,
+      ...(r.humanSummary.recommendedAction ? { recommendedAction: r.humanSummary.recommendedAction } : {}),
+      ...(typeof r.humanSummary.salesDemoReady === 'boolean'
+        ? { salesDemoReady: r.humanSummary.salesDemoReady }
+        : {}),
+      ...(r.humanSummary.confidence ? { confidence: r.humanSummary.confidence } : {}),
       headline: r.humanSummary.headline,
       highlights: r.humanSummary.highlights,
       topFixes: r.humanSummary.topFixes,
@@ -1484,6 +1633,8 @@ export async function executeBoundedHomepageEvaluation(params: {
     severity: issue.severity,
     title: issue.title,
     detail: issue.ruleId ? `[${issue.ruleId}] ${issue.detail}` : issue.detail,
+    ...(issue.section ? { section: issue.section } : {}),
+    ...(issue.fixInstruction ? { fixInstruction: issue.fixInstruction } : {}),
     evidence: issue.evidence,
   }));
 
@@ -1503,6 +1654,7 @@ export async function executeBoundedHomepageEvaluation(params: {
     issues: reportIssues,
     coverage: verdict.coverage,
     scores: verdict.scores,
+    overallScore: verdict.overallScore,
     quality: verdict.quality,
     artifacts: browser.artifacts,
     ...(store.checks ? { checksSnapshot: checksSnapshotMeta } : {}),

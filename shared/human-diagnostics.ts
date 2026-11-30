@@ -35,16 +35,32 @@ export const evaluationVerdictLabels: Record<EvaluationVerdict, string> = {
   'incomplete-check': '存在未核验范围（待补全或复核）',
 };
 
+export type RecommendedAction = 'PASS' | 'REVISE' | 'REGENERATE' | 'HUMAN_REVIEW';
+
+export const recommendedActionLabels: Record<RecommendedAction, string> = {
+  PASS: 'PASS · 建议作销售 Demo',
+  REVISE: 'REVISE · 定向修改后可交付',
+  REGENERATE: 'REGENERATE · 建议重生成',
+  HUMAN_REVIEW: 'HUMAN_REVIEW · 需人工复核',
+};
+
+export type EvaluationConfidence = 'high' | 'medium' | 'low';
+
 export interface EvaluationHumanSummary {
   verdict: EvaluationVerdict;
   headline: string;
   highlights: string[];
   topFixes: string[];
   unverifiedNote?: string;
+  recommendedAction?: RecommendedAction;
+  salesDemoReady?: boolean;
+  confidence?: EvaluationConfidence;
 }
 
 const VALID_CATEGORIES = new Set<DiagnosticCategory>(Object.keys(diagnosticCategoryLabels) as DiagnosticCategory[]);
 const VALID_VERDICTS = new Set<EvaluationVerdict>(Object.keys(evaluationVerdictLabels) as EvaluationVerdict[]);
+const VALID_ACTIONS = new Set<RecommendedAction>(Object.keys(recommendedActionLabels) as RecommendedAction[]);
+const VALID_CONFIDENCES = new Set<EvaluationConfidence>(['high', 'medium', 'low']);
 
 /** Strip UUIDs, internal field names, raw API paths and numeric timestamps so non-developers read clean Chinese. */
 export function sanitizeHumanText(input: string, maxLength = 320): string {
@@ -277,16 +293,6 @@ export function deriveEvaluationHumanSummary(report: {
   humanSummary?: EvaluationHumanSummary | null;
 }): EvaluationHumanSummary {
   const existing = report.humanSummary;
-  if (existing && VALID_VERDICTS.has(existing.verdict) && sanitizeHumanText(existing.headline, 120)) {
-    return {
-      verdict: existing.verdict,
-      headline: sanitizeHumanText(existing.headline, 120),
-      highlights: (existing.highlights || []).map(h => sanitizeHumanText(h, 160)).filter(Boolean).slice(0, 5),
-      topFixes: (existing.topFixes || []).map(f => sanitizeHumanText(f, 180)).filter(Boolean).slice(0, 5),
-      ...(existing.unverifiedNote ? { unverifiedNote: sanitizeHumanText(existing.unverifiedNote, 240) } : {}),
-    };
-  }
-
   const issues = report.issues || [];
   const criticalCount = issues.filter(i => i.severity === 'critical').length;
   const majorCount = issues.filter(i => i.severity === 'major').length;
@@ -297,6 +303,52 @@ export function deriveEvaluationHumanSummary(report: {
     ? Math.round((numericScores.reduce((a, b) => a + b, 0) / numericScores.length) * 10) / 10
     : null;
   const unverified = (report.coverage?.unverified || []).map(u => sanitizeHumanText(u, 140)).filter(Boolean);
+
+  const deriveActionAndConfidence = (verdictValue: EvaluationVerdict, rawSummary?: EvaluationHumanSummary | null) => {
+    const requestedAction = rawSummary?.recommendedAction && VALID_ACTIONS.has(rawSummary.recommendedAction)
+      ? rawSummary.recommendedAction
+      : undefined;
+    let recommendedAction: RecommendedAction;
+    if (report.quality === 'passed' && verdictValue === 'ready') {
+      recommendedAction = requestedAction === 'HUMAN_REVIEW' ? 'HUMAN_REVIEW' : 'PASS';
+    } else if (report.quality === 'unverified' || verdictValue === 'incomplete-check') {
+      recommendedAction = 'HUMAN_REVIEW';
+    } else if (
+      requestedAction === 'REGENERATE' ||
+      verdictValue === 'blocked' ||
+      (minScore !== null && minScore < 55) ||
+      criticalCount >= 2
+    ) {
+      recommendedAction = 'REGENERATE';
+    } else {
+      recommendedAction = requestedAction === 'HUMAN_REVIEW' ? 'HUMAN_REVIEW' : 'REVISE';
+    }
+    const salesDemoReady =
+      report.quality === 'passed' &&
+      recommendedAction === 'PASS' &&
+      (rawSummary?.salesDemoReady ?? true);
+    const confidence: EvaluationConfidence =
+      rawSummary?.confidence && VALID_CONFIDENCES.has(rawSummary.confidence)
+        ? rawSummary.confidence
+        : unverified.length > 0 || report.quality === 'unverified'
+          ? 'low'
+          : 'high';
+    return { recommendedAction, salesDemoReady, confidence };
+  };
+
+  if (existing && VALID_VERDICTS.has(existing.verdict) && sanitizeHumanText(existing.headline, 120)) {
+    const { recommendedAction, salesDemoReady, confidence } = deriveActionAndConfidence(existing.verdict, existing);
+    return {
+      verdict: existing.verdict,
+      headline: sanitizeHumanText(existing.headline, 120),
+      highlights: (existing.highlights || []).map(h => sanitizeHumanText(h, 160)).filter(Boolean).slice(0, 5),
+      topFixes: (existing.topFixes || []).map(f => sanitizeHumanText(f, 180)).filter(Boolean).slice(0, 5),
+      ...(existing.unverifiedNote ? { unverifiedNote: sanitizeHumanText(existing.unverifiedNote, 240) } : {}),
+      recommendedAction,
+      salesDemoReady,
+      confidence,
+    };
+  }
 
   let verdict: EvaluationVerdict;
   if (criticalCount >= 2 || (report.quality === 'failed' && minScore !== null && minScore < 55)) {
@@ -359,5 +411,6 @@ export function deriveEvaluationHumanSummary(report: {
     ? `本次共有 ${unverified.length} 项未完整核验（例如：${unverified.slice(0, 2).join('；')}），交付前请人工打开对应页面确认。`
     : undefined;
 
-  return { verdict, headline, highlights, topFixes, ...(unverifiedNote ? { unverifiedNote } : {}) };
+  const { recommendedAction, salesDemoReady, confidence } = deriveActionAndConfidence(verdict, existing);
+  return { verdict, headline, highlights, topFixes, ...(unverifiedNote ? { unverifiedNote } : {}), recommendedAction, salesDemoReady, confidence };
 }

@@ -167,6 +167,10 @@ test('full export includes scoped conversations, frozen files, failed-review evi
     task.delivery = { id: deliveryId, policy: { enabled: true, endpoint: origin, targetEnvironmentId: randomUUID(), auto: false, requirePassed: true, timeoutSeconds: 30 }, status: 'failed', targetOrigin: origin, verificationThreadId: threadId, sourceEnvironmentId: f.envId, sourceSiteId: f.site.siteId, sourceUrl: f.site.url, evaluationTaskId: task.id, updatedAt: Date.now(), error: '', checks: [] };
     f.store.put(task); f.store.event(task.id, 'Authorization: Bearer hidden-event-secret');
     f.store.usage.record(task.id, { id: randomUUID(), source: 'kooboo', stage: 'generation', model: 'deepseek-flash-1017', endpoint: 'https://api.deepseek.com/v1', startedAt: Date.now(), endedAt: Date.now(), status: 'completed', basis: 'request', raw: { input_tokens: 123, output_tokens: 10 } });
+    const evalAccount = 'evaluation:' + task.id;
+    f.store.db.exec('CREATE TABLE IF NOT EXISTS auto_model_accounts(id TEXT PRIMARY KEY, initial_tokens INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS auto_model_requests(id TEXT PRIMARY KEY, account_id TEXT NOT NULL, run_key TEXT NOT NULL, state TEXT NOT NULL, charged INTEGER NOT NULL, fingerprint TEXT NOT NULL DEFAULT \'\');');
+    f.store.db.prepare('INSERT INTO auto_model_accounts(id, initial_tokens) VALUES(?, ?)').run(evalAccount, 0);
+    f.store.db.prepare('INSERT INTO auto_model_requests(id, account_id, run_key, state, charged, fingerprint) VALUES(?, ?, ?, ?, ?, ?)').run('eval-req-1', evalAccount, task.id + ':0', 'unknown', 456, '');
     put(resolve(f.dir, 'automation-runs', task.id, 'evidence', 'failed.png'), 'shot');
     put(resolve(f.dir, 'automation-runs', task.id, 'delivery', deliveryId, 'evidence', 'delivery.txt'), 'delivery evidence');
     const home = resolve(f.dir, 'codex-runtime'); mkdirSync(home, { recursive: true });
@@ -185,6 +189,9 @@ test('full export includes scoped conversations, frozen files, failed-review evi
     for (const line of files.SHA256SUMS.trim().split('\n')) { const [digest, name] = line.split('  '); assert.equal(sha(files[name]), digest, name); }
     assert.equal(JSON.stringify(f.store.db.prepare('SELECT * FROM auto_tasks ORDER BY id').all()), before); assert.equal(f.store.usage.entries(task.id).length, usageBefore);
     assert.equal(JSON.parse(files['platform/environment.json']).software.codexSdk, '0.167.0');
+    assert.equal(typeof JSON.parse(files['platform/environment.json']).software.agy, 'string');
+    assert.ok(JSON.parse(files['platform/usage/budgetAccounts.json']).some((row: { id: string }) => row.id === evalAccount));
+    assert.ok(JSON.parse(files['platform/usage/budgetRequests.json']).some((row: { id: string; account_id: string }) => row.id === 'eval-req-1' && row.account_id === evalAccount));
   } finally { await exports?.close(); await new Promise<void>(resolve => server.close(() => resolve())); await f.close(); }
 });
 

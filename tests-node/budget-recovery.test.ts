@@ -597,3 +597,102 @@ test('POST /resume directly queues failed prepared generation task for same-sess
     await f.close();
   }
 });
+
+test('POST /resume directly queues interrupted unfinished upgrade evaluation and refreshes frozen model to latest settings', async () => {
+  const f = await fixture();
+  try {
+    const settings = f.vault.automation();
+    const publishedRule = f.store.publish({
+      name: 'Rule',
+      kind: 'site',
+      scenarios: ['upgrade'],
+      sop: 'check',
+      references: '',
+      criteria: [{ id: 'layout', label: 'Layout', weight: 100, instruction: 'check', required: true, viewports: ['desktop'], scopes: ['homepage'] }],
+    });
+    const site2 = {
+      id: randomUUID(),
+      resourceId: f.task.resourceId,
+      versionId: f.task.versionId,
+      environmentId: '',
+      siteId: randomUUID(),
+      name: 'EvalTargetSite',
+      url: 'https://eval-target.invalid/',
+      createdAt: Date.now(),
+    };
+    f.store.saveSite(site2);
+    const evalTask = f.store.create({
+      resourceIds: [f.task.resourceId],
+      kind: 'evaluation',
+      scope: 'homepage',
+      environmentId: '',
+      generatedSiteId: site2.id,
+      ruleId: publishedRule.id,
+      requirements: '',
+    }, settings)[0];
+    evalTask.scenario = 'upgrade';
+    evalTask.status = 'interrupted';
+    evalTask.stopped = true;
+    evalTask.report = null;
+    evalTask.threadId = 'stale-thread-id';
+    evalTask.error = '同一预算仍有模型请求执行中，请等待当前执行结束后恢复。';
+    evalTask.model = {
+      name: 'gemini-4-hydrogen-low',
+      endpoint: 'https://generativelanguage.googleapis.com',
+      backend: 'agy',
+      authMode: 'gemini-api-key',
+      effort: '',
+    };
+    f.store.scheduleFollowup(evalTask, settings.followup);
+    const followupReqId = randomUUID();
+    new RequestBudget(f.store.db, {
+      key: 'followup:' + evalTask.followup!.budgetId,
+      runKey: evalTask.followup!.budgetId!,
+      maxTokens: 100000,
+      maxRequests: 5,
+    }).reserve(followupReqId, Buffer.from('{}'), 'gemini');
+    f.store.usage.record(evalTask.id, {
+      id: followupReqId,
+      source: 'agy',
+      stage: 'followup',
+      model: 'gemini-4-hydrogen',
+      endpoint: 'https://generativelanguage.googleapis.com',
+      startedAt: 1,
+      endedAt: 2,
+      status: 'failed',
+      basis: 'request',
+      raw: null,
+    });
+    evalTask.status = 'interrupted';
+    evalTask.stopped = true;
+    evalTask.followup!.state = 'interrupted';
+    f.store.put(evalTask);
+
+    // Colleague switches settings to OAuth before resuming:
+    f.vault.updateAutomation({
+      ...settings,
+      evaluationBackend: 'agy',
+      agy: { authMode: 'oauth', model: 'gemini-3.8-flash-medium', effort: '', baseUrl: '', binaryPath: '' },
+    });
+
+    const resumed = await f.app.inject({ method: 'POST', url: `/api/automation/tasks/${evalTask.id}/resume`, headers: f.headers });
+    assert.equal(resumed.statusCode, 200, resumed.body);
+    const saved = f.store.task(evalTask.id)!;
+    assert.equal(saved.status, 'queued');
+    assert.equal(saved.error, '');
+    assert.equal(saved.threadId, '');
+    assert.equal(saved.followup!.state, 'resolved');
+    assert.equal(saved.followup!.executionStopped, true);
+    assert.deepEqual(saved.model, {
+      name: 'gemini-3.8-flash-medium',
+      endpoint: 'agy://oauth',
+      backend: 'agy',
+      authMode: 'oauth',
+      effort: '',
+    });
+    assert.equal(f.store.db.prepare('SELECT state FROM auto_model_requests WHERE id=?').get(followupReqId).state, 'retained');
+    assert.match(f.store.events(evalTask.id).map(e => e.message).join('\n'), /已刷新评测模型：agy\/oauth\/gemini-3\.8-flash-medium/);
+  } finally {
+    await f.close();
+  }
+});

@@ -9,6 +9,8 @@ import { ModelBudgetExceeded, RequestBudget, type RequestBudgetPolicy } from './
 import { optimizationBudgetReason } from './optimization.js';
 import { setTimeout as delay } from 'node:timers/promises';
 
+class ClientDisconnectedBeforeSlot extends Error {}
+
 function maskSensitive(rawDetail: string, secrets: string[]): string {
   let clean = rawDetail;
   for (const secret of secrets) {
@@ -64,6 +66,33 @@ export async function usageCapture(taskId:string,stage:UsageStage,store:Automati
   const source=isGemini?'agy':'codex';
   const maxRequestBytes=(stage==='followup'?32:128)*1024*1024;
   const token=randomUUID()+randomUUID(),active=new Set<Promise<void>>(),controllers=new Set<AbortController>();
+  const closeController=new AbortController(),queueSignal=AbortSignal.any([runSignal,closeController.signal]);
+  const maxConcurrent=budget?(policy?.maxConcurrent??1):0,maxQueue=Math.max(32,maxConcurrent*8);
+  let inFlight=0;
+  const slotWaiters:Array<{grant:()=>boolean}>=[];
+  const acquireSlot=(res:import('node:http').ServerResponse):Promise<boolean>=>{
+    if(!budget)return Promise.resolve(false);
+    if(res.destroyed||res.writableEnded)return Promise.reject(new ClientDisconnectedBeforeSlot());
+    if(queueSignal.aborted)return Promise.reject(queueSignal.reason);
+    if(inFlight<maxConcurrent&&slotWaiters.length===0){inFlight++;return Promise.resolve(true);}
+    if(slotWaiters.length>=maxQueue)return Promise.reject(new ModelBudgetExceeded('同一预算并发排队请求过多，请稍后重试。'));
+    return new Promise<boolean>((resolve,reject)=>{
+      let settled=false;
+      const onAbort=()=>{if(settled)return;settled=true;cleanup();reject(queueSignal.reason);};
+      const onClose=()=>{if(settled||res.writableEnded)return;settled=true;cleanup();reject(new ClientDisconnectedBeforeSlot());};
+      const cleanup=()=>{queueSignal.removeEventListener('abort',onAbort);res.off('close',onClose);};
+      queueSignal.addEventListener('abort',onAbort,{once:true});
+      res.on('close',onClose);
+      slotWaiters.push({grant:()=>{
+        if(settled||res.destroyed||res.writableEnded||queueSignal.aborted)return false;
+        settled=true;cleanup();resolve(true);return true;
+      }});
+    });
+  };
+  const releaseSlot=()=>{
+    while(slotWaiters.length){const next=slotWaiters.shift()!;if(next.grant())return;}
+    inFlight=Math.max(0,inFlight-1);
+  };
   const server=createServer((req,res)=>{
     const work=(async()=>{
       const authHeader=isGemini?String(req.headers['x-goog-api-key']||''):String(req.headers.authorization||'');
@@ -90,6 +119,29 @@ export async function usageCapture(taskId:string,stage:UsageStage,store:Automati
           model=parsed.model||model;
         }
       }catch{res.writeHead(400).end();return;}
+      if(isGemini&&typeof req.url==='string'&&req.url.includes(':countTokens')){
+        const ctController=new AbortController();controllers.add(ctController);
+        const onCtClose=()=>{if(!res.writableEnded)ctController.abort(new Error('SDK connection closed'));};
+        res.on('close',onCtClose);
+        try{
+          const upstream=await fetch(endpoint+req.url,{method:'POST',headers:{'Content-Type':'application/json',Accept:req.headers.accept||'application/json','x-goog-api-key':upstreamApiKey},body:new Uint8Array(body),signal:AbortSignal.any([runSignal,ctController.signal]),redirect:'error'});
+          const payload=Buffer.from(await upstream.arrayBuffer());
+          if(!res.destroyed){res.writeHead(upstream.status,{'content-type':upstream.headers.get('content-type')||'application/json','cache-control':'no-store'});res.end(payload);}
+        }catch{
+          if(!res.headersSent&&!res.destroyed)res.writeHead(502,{'content-type':'application/json'});
+          if(!res.destroyed)res.end(JSON.stringify({error:{message:'countTokens 上游连接失败'}}));
+        }finally{res.off('close',onCtClose);controllers.delete(ctController);}
+        return;
+      }
+      let slotAcquired=false;
+      try{
+      try{slotAcquired=await acquireSlot(res);}catch(error){
+        if(error instanceof ClientDisconnectedBeforeSlot)return;
+        if(closeController.signal.aborted&&!runSignal.aborted){if(!res.headersSent&&!res.destroyed)res.writeHead(503).end();return;}
+        const reason=requestError||(error instanceof ModelBudgetExceeded?error:new ModelBudgetExceeded(error instanceof Error?error.message:'模型预算不可用'));
+        if(!res.headersSent&&!res.destroyed)res.writeHead(429,{'content-type':'application/json'}).end(JSON.stringify({error:{code:'automation_budget_exceeded',message:reason.message}}));
+        limitController.abort(reason);return;
+      }
       let observation:UsageObservation={id:randomUUID(),source,stage,model,endpoint,startedAt:Date.now(),endedAt:Date.now(),status:'unknown',basis:'request',raw:null};
       let price=isGemini?null:store.usage.price(endpoint,model,observation.startedAt);
       try{
@@ -202,6 +254,7 @@ export async function usageCapture(taskId:string,stage:UsageStage,store:Automati
       finally{
         res.off('close',disconnected);controllers.delete(controller);observation.endedAt=Date.now();budget?.complete(observation.id,observation.raw);store.usage.complete(taskId,observation,price&&(!observation.responseModel||price.models.some(model=>model.toLowerCase()===observation.responseModel!.toLowerCase()))?price:null);if(!res.destroyed)res.end();
       }
+      }finally{if(slotAcquired)releaseSlot();}
     })();active.add(work);void work.catch(()=>{if(!res.destroyed)res.destroy();}).finally(()=>active.delete(work));
   });
   await new Promise<void>((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
@@ -214,6 +267,6 @@ export async function usageCapture(taskId:string,stage:UsageStage,store:Automati
     get error(){return limitController.signal.reason as ModelBudgetExceeded|undefined||requestError;},
     env,
     fallback(raw:Record<string,unknown>,startedAt:number){if(!requests)store.usage.record(taskId,{id:randomUUID(),source,stage,model:resolved.name,endpoint,startedAt,endedAt:Date.now(),status:'completed',basis:'sdk-turn',raw});},
-    async close(){for(const controller of controllers)controller.abort();server.closeAllConnections();await Promise.allSettled([...active]);await new Promise<void>(r=>server.close(()=>r()));},
+    async close(){closeController.abort(new Error('Relay closed'));for(const controller of controllers)controller.abort();server.closeAllConnections();await Promise.allSettled([...active]);await new Promise<void>(r=>server.close(()=>r()));},
   };
 }

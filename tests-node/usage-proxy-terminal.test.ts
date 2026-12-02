@@ -86,7 +86,7 @@ for(const mode of ['recover','exhaust','partial'] as const)test(`evaluation rela
   }finally{await relay?.close();upstream.closeAllConnections();await new Promise<void>(done=>upstream.close(()=>done()));db.close();rmSync(directory,{recursive:true,force:true});}
 });
 
-test('evaluation relay with maxConcurrent=2 executes two concurrent SSE batches and rejects a third concurrent request', async () => {
+test('evaluation relay with maxConcurrent=2 executes two concurrent SSE batches, queues a third concurrent request, and still rejects orphaned DB active rows', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'relay-concurrent-'));
   const db = new Database(join(directory, 'db.sqlite'));
   const store = new AutomationStore(db), vault = new Vault(directory);
@@ -114,12 +114,15 @@ test('evaluation relay with maxConcurrent=2 executes two concurrent SSE batches 
   let releaseHold!: () => void, markTwoActive!: () => void;
   const hold = new Promise<void>(resolve => { releaseHold = resolve; });
   const twoActive = new Promise<void>(resolve => { markTwoActive = resolve; });
-  let heldCount = 0;
+  let heldCount = 0, heldOverlap = 0, maxHeldOverlap = 0;
   const heldUpstream = createServer(async (req, res) => {
     for await (const _ of req) { /* drain */ }
     heldCount++;
+    heldOverlap++;
+    maxHeldOverlap = Math.max(maxHeldOverlap, heldOverlap);
     if (heldCount >= 2) markTwoActive();
-    await hold;
+    if (heldCount <= 2) await hold;
+    heldOverlap--;
     if (!res.destroyed) {
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       res.end('data: ' + JSON.stringify({ type: 'response.completed', response: { status: 'completed', usage: { input_tokens: 10, output_tokens: 2 } } }) + '\n\n');
@@ -128,6 +131,7 @@ test('evaluation relay with maxConcurrent=2 executes two concurrent SSE batches 
 
   let relay1: Awaited<ReturnType<typeof usageCapture>> | undefined;
   let relay2: Awaited<ReturnType<typeof usageCapture>> | undefined;
+  let relay3: Awaited<ReturnType<typeof usageCapture>> | undefined;
   try {
     await Promise.all([
       new Promise<void>(done => upstream.listen(0, '127.0.0.1', done)),
@@ -180,21 +184,44 @@ test('evaluation relay with maxConcurrent=2 executes two concurrent SSE batches 
     const p2 = post2('mobile');
     await twoActive;
 
-    const r3 = await post2('third');
-    assert.equal(r3.status, 429);
-    const body3 = JSON.parse(await r3.text());
-    assert.equal(body3.error.code, 'automation_budget_exceeded');
-    assert.match(body3.error.message, /同一预算仍有模型请求执行中/);
-    assert.match(relay2.error?.message || '', /同一预算仍有模型请求执行中/);
+    const p3 = post2('third');
+    await new Promise(done => setTimeout(done, 40));
+    assert.equal(heldCount, 2, 'third request must queue without entering upstream while 2 slots are active');
+    assert.equal(relay2.error, undefined);
 
     releaseHold();
-    await Promise.allSettled([p1, p2]);
+    const responses = await Promise.all([p1, p2, p3]);
+    assert.deepEqual(responses.map(r => r.status), [200, 200, 200]);
+    await Promise.all(responses.map(r => r.text()));
     await relay2.close();
+    assert.equal(relay2.error, undefined);
     relay2 = undefined;
+    assert.equal(maxHeldOverlap, 2);
+    assert.equal(heldCount, 3);
+    assert.equal(new RequestBudget(db, policy2).activeRequests(), 0);
+
+    // Orphaned DB active row (e.g. from a crashed prior process) still triggers 429 guard:
+    const id3 = randomUUID();
+    const policy3 = { key: 'evaluation:' + id3, runKey: id3, maxRequests: 6, maxTokens: 3_000_000, maxOutputTokens: 16384, maxConcurrent: 1 };
+    new RequestBudget(db, policy3).reserve('orphan-row', Buffer.from('{}'));
+    relay3 = await usageCapture(id3, 'evaluation', store, vault, AbortSignal.timeout(5000), policy3);
+    const orphanRes = await fetch(relay3.env.AUTOMATION_RESPONSES_URL + '/responses', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + relay3.env.EVALUATOR_MODEL_KEY, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-flash-1017', input: 'after-orphan' }),
+    });
+    assert.equal(orphanRes.status, 429);
+    const orphanBody = JSON.parse(await orphanRes.text());
+    assert.equal(orphanBody.error.code, 'automation_budget_exceeded');
+    assert.match(orphanBody.error.message, /同一预算仍有模型请求执行中/);
+    assert.match(relay3.error?.message || '', /同一预算仍有模型请求执行中/);
+    await relay3.close();
+    relay3 = undefined;
   } finally {
     releaseHold();
     await relay1?.close();
     await relay2?.close();
+    await relay3?.close();
     upstream.closeAllConnections();
     heldUpstream.closeAllConnections();
     await Promise.allSettled([

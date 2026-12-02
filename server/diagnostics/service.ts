@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { readdir, rename, rm } from 'node:fs/promises';
@@ -7,6 +8,7 @@ import { platform, release, arch } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import type { DiagnosticExport } from '../../shared/diagnostics.js';
 import { diagnosticActive } from '../../shared/diagnostics.js';
+import { resolveAgyBinary } from '../automation/agy-runtime.js';
 import type { AutomationStore } from '../automation/store.js';
 import type { Vault } from '../lib/vault.js';
 import { Conflict } from '../lib/store.js';
@@ -31,6 +33,23 @@ function packageVersion(name: string) {
     const parent = dirname(path); if (parent === path) break; path = parent;
   }
   return 'unavailable';
+}
+function detectAgyVersion(directory: string, customPath?: string): string {
+  const resolved = resolveAgyBinary(directory, customPath);
+  if (resolved.source === 'missing') return 'unavailable';
+  try {
+    const res = spawnSync(resolved.binaryPath, ['--version'], {
+      encoding: 'utf8',
+      timeout: 3000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    if (res.status !== 0) return 'unavailable';
+    const token = (res.stdout || '').replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '').trim().split(/\s+/)[0];
+    return token || 'unavailable';
+  } catch {
+    return 'unavailable';
+  }
 }
 export interface DiagnosticDependencies { siteExport?: (request: SiteExportRequest) => Promise<number>; cleanupIntervalMs?: number }
 
@@ -152,7 +171,8 @@ export class DiagnosticExports {
     for (const task of snapshot.tasks) if (task.report) await collector.data(`platform/reports/${task.id}.json`, task.report);
     const config = this.vault.get(), environmentIds = new Set([snapshot.site?.environmentId, ...snapshot.tasks.map(task => task.environmentId)]);
     const deliveryDefaults = resolveDeliveryDefaults(config);
-    await collector.data('platform/environment.json', { capturedAt: Date.now(), system: { platform: platform(), release: release(), arch: arch(), node: process.version, versions: process.versions }, software: { platform: packageVersion('kooboo-ai-automation-lab'), codexSdk: packageVersion('@openai/codex-sdk'), playwright: packageVersion('playwright') }, deliveryDefaults: { endpoint: deliveryDefaults.endpoint, savedEndpoint: deliveryDefaults.savedEndpoint, hasToken: Boolean(deliveryDefaults.token), hasSavedToken: deliveryDefaults.hasSavedToken, tokenFromEnv: deliveryDefaults.tokenFromEnv, endpointFromEnv: deliveryDefaults.endpointFromEnv }, environments: config.environments.filter(env => environmentIds.has(env.id)).map(({ token: _token, delivery, ...env }) => ({ ...env, ...(delivery ? { delivery: { ...delivery, token: '[已排除]' } } : {}) })), currentModel: { name: config.model.name, endpoint: config.model.endpoint }, currentAutomationSettings: this.vault.automation(), note: '当前设置供诊断对照；任务中冻结的配置才是历史执行依据。未取得的软件版本记为 unavailable。' });
+    const automation = this.vault.automation();
+    await collector.data('platform/environment.json', { capturedAt: Date.now(), system: { platform: platform(), release: release(), arch: arch(), node: process.version, versions: process.versions }, software: { platform: packageVersion('kooboo-ai-automation-lab'), codexSdk: packageVersion('@openai/codex-sdk'), playwright: packageVersion('playwright'), agy: detectAgyVersion(this.directory, automation.agy?.binaryPath) }, deliveryDefaults: { endpoint: deliveryDefaults.endpoint, savedEndpoint: deliveryDefaults.savedEndpoint, hasToken: Boolean(deliveryDefaults.token), hasSavedToken: deliveryDefaults.hasSavedToken, tokenFromEnv: deliveryDefaults.tokenFromEnv, endpointFromEnv: deliveryDefaults.endpointFromEnv }, environments: config.environments.filter(env => environmentIds.has(env.id)).map(({ token: _token, delivery, ...env }) => ({ ...env, ...(delivery ? { delivery: { ...delivery, token: '[已排除]' } } : {}) })), currentModel: { name: config.model.name, endpoint: config.model.endpoint }, currentAutomationSettings: automation, note: '当前设置供诊断对照；任务中冻结的配置才是历史执行依据。未取得的软件版本记为 unavailable。' });
     if (snapshot.versions.length < new Set(snapshot.tasks.map(task => task.versionId)).size) collector.issue('inputs', '部分任务引用的冻结输入版本已不存在');
   }
   private async collectFiles(snapshot: DiagnosticSnapshot, collector: DiagnosticCollector) {

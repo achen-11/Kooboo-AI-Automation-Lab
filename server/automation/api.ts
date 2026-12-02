@@ -263,10 +263,21 @@ export function registerAutomationApi(app:FastifyInstance,store:AutomationStore,
       }
       // The user explicitly resumed a stopped evaluation. No AI decision is
       // needed to decide whether to retry, nor another spent followup window.
-      if(task.kind==='evaluation'&&(task.scenario==='site-template'||wasCancelled&&!task.followup)){
+      if(task.kind==='evaluation'&&!task.report){
+        const resolvedModel=resolveEvaluationModel(executionSettings(),vault.get().model.endpoint);
+        const nextModel:NonNullable<AutomationTask['model']>=resolvedModel.backend==='agy'
+          ?{name:resolvedModel.name,endpoint:resolvedModel.endpoint,backend:'agy',authMode:resolvedModel.authMode,effort:resolvedModel.effort}
+          :{name:resolvedModel.name,endpoint:resolvedModel.endpoint};
+        const modelChanged=(task.model?.backend??'codex')!==(nextModel.backend??'codex')
+          ||task.model?.authMode!==nextModel.authMode
+          ||task.model?.name!==nextModel.name
+          ||task.model?.endpoint!==nextModel.endpoint
+          ||(task.model?.effort??'')!==(nextModel.effort??'');
+        if(modelChanged){task.model=nextModel;task.threadId='';}
         task.status='queued';delete task.interruption;task.error='';
         if(task.followup){task.followup.state='resolved';task.followup.executionStopped=true;}
-        store.put(task);store.event(id,task.scenario==='site-template'?'按原输入、站点版本和已校验证据直接恢复独立评测；保留累计用量与跟进预算。':'重新启动已取消的独立评测任务，按原输入与站点版本排队执行。');return task;
+        const modelNotice=modelChanged?`（已刷新评测模型：${nextModel.backend==='agy'?`agy/${nextModel.authMode}/${nextModel.name}`:`codex/${nextModel.name}`}）`:'';
+        store.put(task);store.event(id,task.scenario==='site-template'&&!modelChanged?'按原输入、站点版本和已校验证据直接恢复独立评测；保留累计用量与跟进预算。':wasCancelled&&!task.followup&&!modelChanged?'重新启动已取消的独立评测任务，按原输入与站点版本排队执行。':`按当前评测配置、原输入与站点版本直接恢复独立评测${modelNotice}；保留累计用量与跟进预算。`);return task;
       }
       if(task.scenario==='site-template'&&task.kind==='generation'&&task.generation?.next&&task.repairEvidence){
         task.status='queued';delete task.interruption;task.error='';

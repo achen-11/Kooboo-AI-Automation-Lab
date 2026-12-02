@@ -31,7 +31,7 @@ export function diagnosticSnapshot(store: AutomationStore, taskId: string): Diag
     const learning = json(select('auto_learning_runs')).filter(row => ids.has(row.taskId) || ids.has(row.workflowId));
     const experienceIds = new Set<string>(learning.flatMap(run => [...(run.adoptions || []).map((a: any) => a.experienceId), ...(run.produced || []), ...(run.outcomes || []).map((a: any) => a.experienceId)]));
     const clocks = new Set([...ids].flatMap(id => [id, 'manifest-' + id])); for (const run of learning) clocks.add(run.id);
-    const budgetIds = new Set<string>([...ids].flatMap(id => ['planning:' + id, 'experience:' + id]));
+    const budgetIds = new Set<string>([...ids].flatMap(id => ['evaluation:' + id, 'planning:' + id, 'experience:' + id]));
     for (const task of tasks) if (task.followup?.budgetId) budgetIds.add('followup:' + task.followup.budgetId);
     for (const run of learning) if (run.budgetId) budgetIds.add(run.budgetId);
     const usage = json(select('auto_usage', `task_id IN (${marks})`, args));

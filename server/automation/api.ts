@@ -274,6 +274,7 @@ export function registerAutomationApi(app:FastifyInstance,store:AutomationStore,
           ||task.model?.endpoint!==nextModel.endpoint
           ||(task.model?.effort??'')!==(nextModel.effort??'');
         if(modelChanged){task.model=nextModel;task.threadId='';}
+        task.evaluationAttempt=(task.evaluationAttempt||0)+1;
         task.status='queued';delete task.interruption;task.error='';
         if(task.followup){task.followup.state='resolved';task.followup.executionStopped=true;}
         const modelNotice=modelChanged?`（已刷新评测模型：${nextModel.backend==='agy'?`agy/${nextModel.authMode}/${nextModel.name}`:`codex/${nextModel.name}`}）`:'';

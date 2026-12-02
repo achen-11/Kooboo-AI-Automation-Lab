@@ -696,3 +696,84 @@ test('POST /resume directly queues interrupted unfinished upgrade evaluation and
     await f.close();
   }
 });
+
+test('POST /resume advances evaluationAttempt so an evaluation interrupted after exhausting maxRequests can resume while retaining cumulative spent tokens', async () => {
+  const f = await fixture();
+  try {
+    const settings = f.vault.automation();
+    const publishedRule = f.store.publish({
+      name: 'Rule',
+      kind: 'site',
+      scenarios: ['upgrade'],
+      sop: 'check',
+      references: '',
+      criteria: [{ id: 'layout', label: 'Layout', weight: 100, instruction: 'check', required: true, viewports: ['desktop'], scopes: ['homepage'] }],
+    });
+    const site2 = {
+      id: randomUUID(),
+      resourceId: f.task.resourceId,
+      versionId: f.task.versionId,
+      environmentId: '',
+      siteId: randomUUID(),
+      name: 'EvalBudgetCapSite',
+      url: 'https://eval-cap.invalid/',
+      createdAt: Date.now(),
+    };
+    f.store.saveSite(site2);
+    const evalTask = f.store.create({
+      resourceIds: [f.task.resourceId],
+      kind: 'evaluation',
+      scope: 'homepage',
+      environmentId: '',
+      generatedSiteId: site2.id,
+      ruleId: publishedRule.id,
+      requirements: '',
+    }, settings)[0];
+    evalTask.scenario = 'upgrade';
+    evalTask.status = 'interrupted';
+    evalTask.stopped = true;
+    evalTask.report = null;
+    evalTask.error = '本次 Agent 已达到模型请求次数上限。';
+    f.store.put(evalTask);
+
+    const oldRunKey = `${evalTask.id}:${evalTask.followup?.attempts || 0}`;
+    const oldBudget = new RequestBudget(f.store.db, {
+      key: 'evaluation:' + evalTask.id,
+      runKey: oldRunKey,
+      maxRequests: 16,
+      maxTokens: 6_000_000,
+      maxOutputTokens: 32768,
+      maxConcurrent: 2,
+    });
+    for (let i = 0; i < 16; i++) {
+      const reqId = randomUUID();
+      oldBudget.reserve(reqId, Buffer.from(JSON.stringify({ input: `req-${i}` })));
+      oldBudget.complete(reqId, { input_tokens: 10, output_tokens: 2 });
+    }
+    const priorSpent = oldBudget.state().spent;
+    assert.equal(priorSpent, 16 * 12);
+    assert.throws(() => oldBudget.reserve('exceeded', Buffer.from('{}')), /模型请求次数上限/);
+
+    const resumed = await f.app.inject({ method: 'POST', url: `/api/automation/tasks/${evalTask.id}/resume`, headers: f.headers });
+    assert.equal(resumed.statusCode, 200, resumed.body);
+    const saved = f.store.task(evalTask.id)!;
+    assert.equal(saved.status, 'queued');
+    assert.equal(saved.evaluationAttempt, 1);
+
+    const nextRunKey = `${saved.id}:${saved.followup?.attempts || 0}:${saved.evaluationAttempt}`;
+    const nextBudget = new RequestBudget(f.store.db, {
+      key: 'evaluation:' + saved.id,
+      runKey: nextRunKey,
+      maxRequests: 16,
+      maxTokens: 6_000_000,
+      maxOutputTokens: 32768,
+      maxConcurrent: 2,
+    });
+    assert.equal(nextBudget.state().spent, priorSpent);
+    assert.equal(nextBudget.state().requests, 0);
+    nextBudget.reserve('after-resume', Buffer.from(JSON.stringify({ input: 'fresh-window' })));
+    assert.equal(nextBudget.state().requests, 1);
+  } finally {
+    await f.close();
+  }
+});

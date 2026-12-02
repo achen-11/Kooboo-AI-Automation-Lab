@@ -80,13 +80,19 @@ export async function usageCapture(taskId:string,stage:UsageStage,store:Automati
       let settled=false;
       const onAbort=()=>{if(settled)return;settled=true;cleanup();reject(queueSignal.reason);};
       const onClose=()=>{if(settled||res.writableEnded)return;settled=true;cleanup();reject(new ClientDisconnectedBeforeSlot());};
-      const cleanup=()=>{queueSignal.removeEventListener('abort',onAbort);res.off('close',onClose);};
-      queueSignal.addEventListener('abort',onAbort,{once:true});
-      res.on('close',onClose);
-      slotWaiters.push({grant:()=>{
+      const cleanup=()=>{
+        queueSignal.removeEventListener('abort',onAbort);
+        res.off('close',onClose);
+        const idx=slotWaiters.indexOf(waiter);
+        if(idx!==-1)slotWaiters.splice(idx,1);
+      };
+      const waiter={grant:()=>{
         if(settled||res.destroyed||res.writableEnded||queueSignal.aborted)return false;
         settled=true;cleanup();resolve(true);return true;
-      }});
+      }};
+      queueSignal.addEventListener('abort',onAbort,{once:true});
+      res.on('close',onClose);
+      slotWaiters.push(waiter);
     });
   };
   const releaseSlot=()=>{
@@ -99,9 +105,12 @@ export async function usageCapture(taskId:string,stage:UsageStage,store:Automati
       const expectedHeader=isGemini?token:('Bearer '+token);
       const a=Buffer.from(authHeader),b=Buffer.from(expectedHeader);
       if(a.length!==b.length||!timingSafeEqual(a,b)){res.writeHead(401).end();return;}
+      let parsedUrl:URL;
+      try{parsedUrl=new URL(req.url||'','http://127.0.0.1');}catch{res.writeHead(400).end();return;}
+      const forwardPath=parsedUrl.pathname+parsedUrl.search;
       const validRoute=isGemini
-        ?(req.method==='POST'&&typeof req.url==='string'&&req.url.startsWith('/v1beta/'))
-        :(req.method==='POST'&&['/responses','/responses/compact'].includes(req.url||''));
+        ?(req.method==='POST'&&parsedUrl.pathname.startsWith('/v1beta/'))
+        :(req.method==='POST'&&['/responses','/responses/compact'].includes(parsedUrl.pathname)&&parsedUrl.search==='');
       if(!validRoute){res.writeHead(404).end();return;}
       const tooLarge=()=>{res.writeHead(413,{'content-type':'application/json'}).end(JSON.stringify({error:{code:'automation_request_too_large',message:`Model request exceeds the local ${maxRequestBytes/1024/1024} MiB image-context limit; restart the evaluation session and reuse saved evidence.`}}));};
       if(Number(req.headers['content-length'])>maxRequestBytes){tooLarge();req.resume();return;}
@@ -112,19 +121,20 @@ export async function usageCapture(taskId:string,stage:UsageStage,store:Automati
       try{
         const parsed=JSON.parse(body.toString());
         if(isGemini){
-          const urlModel=/\/models\/([^/:?]+)/.exec(req.url||'')?.[1];
+          const urlModel=/\/models\/([^/:?]+)/.exec(parsedUrl.pathname)?.[1];
           model=urlModel||model;
         }else{
           if(parsed.model!==undefined&&typeof parsed.model!=='string')throw new Error('Invalid model');
           model=parsed.model||model;
         }
       }catch{res.writeHead(400).end();return;}
-      if(isGemini&&typeof req.url==='string'&&req.url.includes(':countTokens')){
+      const isGeminiCountTokens=isGemini&&/^\/v1beta\/models\/[^/]+:countTokens$/.test(parsedUrl.pathname);
+      if(isGeminiCountTokens){
         const ctController=new AbortController();controllers.add(ctController);
         const onCtClose=()=>{if(!res.writableEnded)ctController.abort(new Error('SDK connection closed'));};
         res.on('close',onCtClose);
         try{
-          const upstream=await fetch(endpoint+req.url,{method:'POST',headers:{'Content-Type':'application/json',Accept:req.headers.accept||'application/json','x-goog-api-key':upstreamApiKey},body:new Uint8Array(body),signal:AbortSignal.any([runSignal,ctController.signal]),redirect:'error'});
+          const upstream=await fetch(endpoint+forwardPath,{method:'POST',headers:{'Content-Type':'application/json',Accept:req.headers.accept||'application/json','x-goog-api-key':upstreamApiKey},body:new Uint8Array(body),signal:AbortSignal.any([runSignal,ctController.signal]),redirect:'error'});
           const payload=Buffer.from(await upstream.arrayBuffer());
           if(!res.destroyed){res.writeHead(upstream.status,{'content-type':upstream.headers.get('content-type')||'application/json','cache-control':'no-store'});res.end(payload);}
         }catch{
@@ -150,7 +160,7 @@ export async function usageCapture(taskId:string,stage:UsageStage,store:Automati
         const task=store.task(taskId),cost=task?optimizationBudgetReason(task,store):'';
         if(cost)throw new ModelBudgetExceeded(cost);
         store.db.transaction(()=>{if(budget){
-          if(!isGemini&&req.url==='/responses/compact'){const parsed=JSON.parse(body.toString());parsed.__compact=true;body=Buffer.from(JSON.stringify(parsed));}
+          if(!isGemini&&parsedUrl.pathname==='/responses/compact'){const parsed=JSON.parse(body.toString());parsed.__compact=true;body=Buffer.from(JSON.stringify(parsed));}
           body=budget.reserve(observation.id,body,isGemini?'gemini':'responses');
         }store.usage.record(taskId,observation,price);});
       }catch(error){
@@ -189,7 +199,7 @@ export async function usageCapture(taskId:string,stage:UsageStage,store:Automati
               Accept:req.headers.accept||'text/event-stream',
               ...(isGemini?{'x-goog-api-key':upstreamApiKey}:{Authorization:'Bearer '+upstreamApiKey}),
             };
-            upstream=await fetch(endpoint+req.url,{method:'POST',headers:upstreamHeaders,body:new Uint8Array(body),signal:combined,redirect:'error'});
+            upstream=await fetch(endpoint+forwardPath,{method:'POST',headers:upstreamHeaders,body:new Uint8Array(body),signal:combined,redirect:'error'});
             if(['evaluation','planning','followup'].includes(stage)&&upstream.ok&&upstream.body){reader=upstream.body.getReader();first=await reader.read();}
             break;
           }catch(error){

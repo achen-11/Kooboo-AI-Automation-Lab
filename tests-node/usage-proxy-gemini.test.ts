@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
+import { createConnection } from 'node:net';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -336,7 +337,7 @@ test('usageCapture passes Gemini :countTokens through without budget slot, gener
   const upstream = createServer(async (req, res) => {
     let raw = '';
     for await (const chunk of req) raw += chunk;
-    if ((req.url || '').includes(':countTokens')) {
+    if (new URL(req.url || '', 'http://127.0.0.1').pathname.endsWith(':countTokens')) {
       seenCountTokensBodies.push(JSON.parse(raw || '{}'));
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ totalTokens: 42 }));
@@ -528,6 +529,179 @@ test('usageCapture still blocks with 429 when an orphaned active reservation alr
     assert.equal(res.status, 429);
     assert.match(relay.error?.message || '', /同一预算仍有模型请求执行中/);
   } finally {
+    await relay?.close();
+    upstream.closeAllConnections();
+    await new Promise<void>(done => upstream.close(() => done()));
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('usageCapture does not let query or fragment :countTokens bypass Gemini budget or usage recording', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'relay-gemini-bypass-'));
+  const db = new Database(join(dir, 'db.sqlite'));
+  const store = new AutomationStore(db);
+  const vault = new Vault(dir);
+  const taskId = randomUUID();
+  const seen: Array<{ url: string; body: Record<string, unknown> }> = [];
+
+  const upstream = createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    seen.push({ url: req.url || '', body: JSON.parse(raw || '{}') });
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      modelVersion: 'gemini-4-hydrogen',
+      candidates: [{ content: { parts: [{ text: 'ok' }] } }],
+      usageMetadata: { promptTokenCount: 30, candidatesTokenCount: 5 },
+    }));
+  });
+
+  let relay: Awaited<ReturnType<typeof usageCapture>> | undefined;
+  try {
+    await new Promise<void>(done => upstream.listen(0, '127.0.0.1', done));
+    const baseUrl = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`;
+    vault.updateAutomation({
+      ...defaultAutomationSettings,
+      evaluationBackend: 'agy',
+      agy: { ...defaultAgySettings, authMode: 'gemini-api-key', model: 'gemini-4-hydrogen-low', baseUrl },
+    });
+    vault.update({ ...vault.get(), agyAuth: { geminiApiKey: 'real-gemini-secret' } });
+
+    const policy = { key: `followup:${taskId}`, runKey: taskId, maxRequests: 5, maxTokens: 100_000, maxOutputTokens: 4096 };
+    relay = await usageCapture(taskId, 'followup', store, vault, AbortSignal.timeout(5000), policy);
+
+    const queryRes = await fetch(`${relay.env.AUTOMATION_GEMINI_BASE_URL}/v1beta/models/gemini-4-hydrogen:generateContent?hint=:countTokens`, {
+      method: 'POST',
+      headers: { 'x-goog-api-key': relay.env.AUTOMATION_GEMINI_KEY, 'content-type': 'application/json' },
+      body: JSON.stringify({ contents: [{ parts: [{ text: 'q' }] }], generationConfig: { maxOutputTokens: 99999 } }),
+    });
+    assert.equal(queryRes.status, 200);
+    await queryRes.text();
+
+    const relayUrl = new URL(relay.env.AUTOMATION_GEMINI_BASE_URL);
+    const rawPayload = JSON.stringify({ contents: [{ parts: [{ text: 'frag' }] }], generationConfig: { maxOutputTokens: 99999 } });
+    const rawHttpResponse = await new Promise<string>((resolve, reject) => {
+      const sock = createConnection({ host: relayUrl.hostname, port: Number(relayUrl.port) }, () => {
+        sock.write(
+          `POST /v1beta/models/gemini-4-hydrogen:generateContent#:countTokens HTTP/1.1\r\n` +
+          `Host: ${relayUrl.host}\r\n` +
+          `x-goog-api-key: ${relay!.env.AUTOMATION_GEMINI_KEY}\r\n` +
+          `content-type: application/json\r\n` +
+          `content-length: ${Buffer.byteLength(rawPayload)}\r\n` +
+          `connection: close\r\n\r\n` +
+          rawPayload,
+        );
+      });
+      let out = '';
+      sock.setEncoding('utf8');
+      sock.on('data', chunk => { out += chunk; });
+      sock.on('end', () => resolve(out));
+      sock.on('error', reject);
+    });
+    assert.match(rawHttpResponse, /^HTTP\/1\.1 200 /);
+
+    await relay.close();
+    relay = undefined;
+
+    assert.equal(seen.length, 2);
+    assert.equal((seen[0].body.generationConfig as { maxOutputTokens: number }).maxOutputTokens, 4096);
+    assert.equal((seen[1].body.generationConfig as { maxOutputTokens: number }).maxOutputTokens, 4096);
+    assert.equal(store.usage.entries(taskId).length, 2);
+    assert.equal(new RequestBudget(db, policy).state().requests, 2);
+  } finally {
+    await relay?.close();
+    upstream.closeAllConnections();
+    await new Promise<void>(done => upstream.close(() => done()));
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('usageCapture prunes disconnected queued waiters so 35 sequential cancelled waiters do not hit maxQueue or abort active request', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'relay-gemini-prune-'));
+  const db = new Database(join(dir, 'db.sqlite'));
+  const store = new AutomationStore(db);
+  const vault = new Vault(dir);
+  const taskId = randomUUID();
+  let callCount = 0;
+  let firstStarted!: () => void;
+  const waitFirst = new Promise<void>(resolve => { firstStarted = resolve; });
+  let releaseFirst!: () => void;
+  const holdFirst = new Promise<void>(resolve => { releaseFirst = resolve; });
+
+  const upstream = createServer(async (req, res) => {
+    for await (const _ of req) { /* drain */ }
+    const idx = ++callCount;
+    if (idx === 1) {
+      firstStarted();
+      await holdFirst;
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end('data: ' + JSON.stringify({
+      modelVersion: 'gemini-4-hydrogen',
+      candidates: [{ content: { parts: [{ text: `ok-${idx}` }] } }],
+      usageMetadata: { promptTokenCount: 20, candidatesTokenCount: 5 },
+    }) + '\n\n');
+  });
+
+  let relay: Awaited<ReturnType<typeof usageCapture>> | undefined;
+  try {
+    await new Promise<void>(done => upstream.listen(0, '127.0.0.1', done));
+    const baseUrl = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`;
+    vault.updateAutomation({
+      ...defaultAutomationSettings,
+      evaluationBackend: 'agy',
+      agy: { ...defaultAgySettings, authMode: 'gemini-api-key', model: 'gemini-4-hydrogen-low', baseUrl },
+    });
+    vault.update({ ...vault.get(), agyAuth: { geminiApiKey: 'real-gemini-secret' } });
+
+    const policy = { key: `followup:${taskId}`, runKey: taskId, maxRequests: 10, maxTokens: 100_000, maxOutputTokens: 4096 };
+    relay = await usageCapture(taskId, 'followup', store, vault, AbortSignal.timeout(8000), policy);
+
+    const p1 = fetch(`${relay.env.AUTOMATION_GEMINI_BASE_URL}/v1beta/models/gemini-4-hydrogen:streamGenerateContent?alt=sse`, {
+      method: 'POST',
+      headers: { 'x-goog-api-key': relay.env.AUTOMATION_GEMINI_KEY, 'content-type': 'application/json' },
+      body: JSON.stringify({ contents: [{ parts: [{ text: 'first' }] }] }),
+    });
+    await waitFirst;
+
+    for (let i = 0; i < 35; i++) {
+      const ac = new AbortController();
+      const pending = fetch(`${relay.env.AUTOMATION_GEMINI_BASE_URL}/v1beta/models/gemini-4-hydrogen:streamGenerateContent?alt=sse`, {
+        method: 'POST',
+        headers: { 'x-goog-api-key': relay.env.AUTOMATION_GEMINI_KEY, 'content-type': 'application/json' },
+        body: JSON.stringify({ contents: [{ parts: [{ text: `cancelled-${i}` }] }] }),
+        signal: ac.signal,
+      });
+      await new Promise(done => setTimeout(done, 5));
+      ac.abort();
+      await assert.rejects(() => pending);
+      await new Promise(done => setTimeout(done, 5));
+    }
+    assert.equal(relay.error, undefined);
+
+    const pLast = fetch(`${relay.env.AUTOMATION_GEMINI_BASE_URL}/v1beta/models/gemini-4-hydrogen:streamGenerateContent?alt=sse`, {
+      method: 'POST',
+      headers: { 'x-goog-api-key': relay.env.AUTOMATION_GEMINI_KEY, 'content-type': 'application/json' },
+      body: JSON.stringify({ contents: [{ parts: [{ text: 'live-after-cancelled' }] }] }),
+    });
+    await new Promise(done => setTimeout(done, 20));
+    assert.equal(relay.error, undefined);
+
+    releaseFirst();
+    const [r1, rLast] = await Promise.all([p1, pLast]);
+    assert.equal(r1.status, 200);
+    assert.equal(rLast.status, 200);
+    await Promise.all([r1.text(), rLast.text()]);
+    await relay.close();
+    assert.equal(relay.error, undefined);
+    relay = undefined;
+
+    assert.equal(callCount, 2);
+    assert.equal(new RequestBudget(db, policy).activeRequests(), 0);
+  } finally {
+    releaseFirst();
     await relay?.close();
     upstream.closeAllConnections();
     await new Promise<void>(done => upstream.close(() => done()));

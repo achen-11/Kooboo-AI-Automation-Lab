@@ -294,7 +294,7 @@ export async function executeEvaluation(task:AutomationTask,store:AutomationStor
   };
   try{
     await prepareTemplate();
-    const attemptKey=`${task.id}:${task.followup?.attempts||0}`;
+    const attemptKey=task.evaluationAttempt?`${task.id}:${task.followup?.attempts||0}:${task.evaluationAttempt}`:`${task.id}:${task.followup?.attempts||0}`;
     const boundedBudgetPolicy=boundedHomepage
       ?{key:'evaluation:'+task.id,runKey:attemptKey,maxRequests:16,maxTokens:6_000_000,maxOutputTokens:32768,maxConcurrent:2}
       :boundedSite
